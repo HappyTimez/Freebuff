@@ -1,0 +1,2 @@
+# Freebuff
+Freebuff CLI projects
