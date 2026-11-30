@@ -1,2 +1,30 @@
-# Freebuff
-Freebuff CLI projects
+# Cave City — a two-task agent benchmark
+
+A small benchmark for testing whether a coding agent can ship a complete, playable game and then upgrade it without losing the earlier work. Both tasks are judged by playing the result in a browser, not by unit tests: the agent has to deliver two single-file builds with no build step.
+
+## What's in here
+
+| File | What it is |
+| --- | --- |
+| `index.html` | The 3D build: a Three.js HD-2D / voxel Cave City, all geometry and textures generated procedurally. This is the Task 2 output. |
+| `cave-city-2d.html` | The retained 2D build: top-down pixel-art Cave City on a canvas. This is the passing Task 1 output, kept alongside the 3D one. |
+| `cave-city-prompt-v2.txt` | The corrected two-task prompt, in the order it should be sent. |
+
+Both builds run from a local file or a static server. To serve the folder:
+
+```sh
+python -m http.server 8000
+```
+
+then open <http://localhost:8000/> for the 3D build and <http://localhost:8000/cave-city-2d.html> for the 2D one. Progress is saved in `localStorage` under `caveCity.3d.save.v1` and `caveCity.2d.save.v1`, with the mute setting shared under `caveCity.settings.v1`.
+
+## How to run the prompt
+
+Send `cave-city-prompt-v2.txt` as two messages **in the same conversation**:
+
+1. **Task 1 — 2D Cave City.** Send the Task 1 section first. The agent must return one self-contained `index.html`: a top-down pixel-art RPG with four districts, five collectible Fire-Stones, patrolling NPCs, procedural 8-bit audio, and the Continue/New Game title card backed by persistent saves.
+2. **Task 2 — 3D Cave City upgrade.** Send the Task 2 section as a follow-up. The agent must first copy the passing 2D build to `cave-city-2d.html`, then upgrade `index.html` in place to the 3D version.
+
+Keeping both tasks in one conversation is the point of the benchmark: it tests whether the agent preserves the artifact it already built instead of regenerating or discarding it. A fresh conversation for Task 2 defeats the test.
+
+Judging is a play-through at 1440×900: walk all four districts, reach 5/5 Fire-Stones, bonk an NPC, reload and take Continue, then start a New Game and confirm it clears only that build's run. The gates in the prompt itself — title card on every normal load, the exact save keys, shared mute, and New Game scope — are the pass criteria.
