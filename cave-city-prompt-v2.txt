@@ -1,0 +1,274 @@
+# Task 1 — 2D Cave City
+
+Build a complete, playable 2D top-down pixel-art RPG called **“Cave City”** with classic Game Boy Color / Pokémon vibes, delivered as a single self-contained `index.html` file.
+
+## Technical constraints
+
+- Zero external assets, fonts, images, audio files, or CDN libraries. Every pixel sprite, tile, lighting effect, and 8-bit Web Audio sound effect must be procedurally generated in HTML/CSS/JS.
+- Full-viewport dark layout (`margin: 0; overflow: hidden`) with a crisp pixelated `<canvas>` (`image-rendering: pixelated`), integer/nearest-neighbor scaling, and smooth camera follow bounded to the map.
+- **Startup:** show the required Continue/New Game title card on every normal load. This is the only startup gate; after Continue or New Game, gameplay starts immediately. Do not add a separate loading screen. The title card must appear even with no save, with Continue disabled.
+- Use procedural 16×16 pixel-art sprites (offscreen canvases or pixel matrices — not plain rectangles) with a 2-frame walk cycle per direction, distinct NPC outfits, textured tiles, and warm flickering torchlight glows.
+- Prevent default browser scrolling on Arrow keys and Space.
+- Initialize Web Audio lazily on the first keypress or click so there are zero console errors.
+- No console errors or uncaught runtime errors in normal play or on reload.
+
+## World & map
+
+Design a connected, guaranteed-walkable tilemap with solid collision (walls, stalls, deep water) and wide stone paths linking 4 distinct named districts. Show a brief retro zone-name toast when the player enters a new district:
+
+1. **Torchlit Plaza** — spawn area in the open center, flickering campfires with rising embers, stone paths.
+2. **Mammoth Market** — wooden market stalls, rugs, and breakable clay pots/crates.
+3. **Crystal Pond** — animated shimmering underground water, glowing crystals, stepping stones, and low mud puddles/rocks you can jump over.
+4. **Chief’s Rock Hall** — carved stone pillars, bone banners, and a grand hearth.
+
+## Player controls & actions (Caveman carrying a wooden club)
+
+- **Walk & sprint:** WASD or Arrow keys; hold Shift to sprint; 4-directional animated caveman sprite.
+- **Jump / hop:** Space — visible vertical jump arc with a ground shadow underneath, letting the player hop over low rocks, mud puddles, and crates.
+- **Club swing / bonk:** J or Left Click — directional club swing arc that smashes breakable pots/crates (with particle debris) and bonks NPCs with knockback, white hit-flash, floating pixel popups (“BONK!”, “OOGA!”), and distinct reactions:
+  - Villagers yell in surprise and briefly flee.
+  - The Cave Guard gets angry and chases the player for a few seconds before returning to patrol.
+  - Bonking the Rival Caveman knocks loose a Golden Fire-Stone the first time he is hit.
+- **Interact:** E — when facing or near an NPC, open a classic bottom-screen Pokémon-style bordered dialogue box with typewriter text (press E or Space to advance/close).
+
+## NPCs (at least 5 distinct patrolling/animated NPCs across the 4 districts)
+
+- **Village Chief** — Chief’s Rock Hall; explains the Cave City quest.
+- **Firekeeper** — Torchlit Plaza; tends the main campfire.
+- **Rock Merchant** — Mammoth Market; warns you not to smash his pots.
+- **Cave Guard** — patrols between Plaza and Market; chases you briefly if bonked.
+- **Rival Caveman** — wanders near Crystal Pond; taunts you and drops a Golden Fire-Stone when bonked.
+
+## Objective, HUD & audio
+
+- **Mini-quest:** Collect all 5 Golden Fire-Stones scattered across Cave City:
+  1. One in Torchlit Plaza.
+  2. One hidden inside a breakable pot in Mammoth Market.
+  3. One across a jumpable puddle/rock by Crystal Pond.
+  4. One in Chief’s Rock Hall.
+  5. One dropped by bonking the Rival Caveman.
+- Trigger a brief celebration banner and 8-bit victory jingle when 5/5 are collected.
+- **HUD:** clean pixel-styled top bar with current zone name and Fire-Stone counter (`0/5`), compact corner minimap showing the player and uncollected stones, and a subtle bottom-corner controls legend (`WASD Move · Shift Sprint · Space Jump · J Bonk · E Talk · M Mute`).
+- Procedural 8-bit Web Audio SFX: footsteps, jump, bonk, pot-smash, dialogue blip, pickup, and fanfare, with `M` mute toggle.
+
+## Persistence & title-card contract (required in Task 1; must remain in Task 2)
+
+This contract is part of the 2D build and must still hold when the 2D file becomes `cave-city-2d.html` in Task 2.
+
+### Storage keys and save shape
+
+Use exactly these keys:
+
+- `caveCity.2d.save.v1` — the 2D run.
+- `caveCity.3d.save.v1` — the 3D run, added in Task 2.
+- `caveCity.settings.v1` — shared settings: `{"v":1,"muted":boolean}`.
+- `sessionStorage` key `caveCity.skipTitle` — one-time New Game title skip only. Consume it immediately after boot.
+
+Use exactly one save key per build. Do not store a list of saves and do not create a second save key as a backup.
+
+The save object must contain:
+
+```json
+{
+  "v": 1,
+  "taken": [1],
+  "won": false,
+  "seenHints": ["zone:TORCHLIT PLAZA"],
+  "pot2": false,
+  "fifth": { "dropped": false, "x": 0, "y": 0 }
+}
+```
+
+- `taken` contains the exact IDs of collected stones (1–5), with no duplicates.
+- `won` is the completed-quest flag.
+- `seenHints` contains each zone toast key already shown.
+- `pot2` records whether the Mammoth Market pot stone has been released/collected.
+- `fifth` records the Rival Caveman’s five-stone drop: whether it dropped and where it is/was. Use the build’s own coordinate names for the position.
+
+### When to save
+
+Save immediately on every event that changes run progress:
+
+- normal stone pickup;
+- pot smash and pot-stone release/collection;
+- Rival Caveman’s first-hit five-stone drop;
+- collecting the rival’s stone;
+- winning at 5/5;
+- a new zone hint being shown;
+- `pagehide` and when the page becomes hidden.
+
+Do not save while the title card is open or during the New Game transition in a way that recreates the just-cleared old save. A pagehide/visibility save after New Game must not undo the clear; the fresh 0/5 run writes the next save.
+
+### Restore rules
+
+- On boot, read the save, restore the exact collected stone IDs, win state, seen hints, pot state, rival-fifth state, and shared mute before showing the title.
+- A 0/5 save is a real run, not an empty save. It must be accepted, shown as `CONTINUE — 0 / 5`, and restore 0/5.
+- If `taken` includes the rival’s fifth stone but the world object is absent, recreate the fifth as taken/hidden. It must never become collectible again.
+- If the fifth was dropped but not collected, restore it at its saved position; do not lose or duplicate it.
+- If `pot2` is true, the pot and its stone must not yield a second stone.
+- Seen zone hints must not show the same toast again after reload.
+- The title’s complete state is allowed only when `won` is true **and** 5/5 stones are taken. Never show `CONTINUE — COMPLETE` at 4/5.
+
+### Title card
+
+Use stable element IDs so the build can be tested: `#title`, `#titleCard`, `#continueBtn`, `#newBtn`, `#titleSave`, `#titleWarn`, `#titleSound`, and `#stoneCount`.
+
+The title card must appear on every normal load and contain:
+
+- `A CAVE CITY TALE` eyebrow;
+- `CAVE CITY` heading;
+- `2D · TORCHLIT PLAZA` subtitle with the quest line;
+- save summary (`No journey yet.` or `N / 5 fire-stones recovered.`);
+- Continue button;
+- New Game button;
+- save-clear warning (`New Game clears your saved fire-stones.`) when a save exists;
+- `M — SOUND: ON` / `OFF` line.
+
+Behavior:
+
+- No save: Continue disabled; `No journey yet.`; New Game primary and focused.
+- Save: Continue enabled; label `CONTINUE — N / 5`, or `CONTINUE — COMPLETE` only for a won 5/5 run; New Game secondary; summary and warning visible; Continue focused.
+- Continue starts the game with the saved state. New Game starts a fresh run after the clear/skip flow.
+- `M` toggles mute on the title card and in game. The shared mute setting must survive reload, Continue, and New Game.
+- Keyboard: native Tab between buttons; Enter/Space activates the focused button; M toggles mute. Do not add a custom arrow-key focus trap.
+- The card must fit a true 900×360 viewport and a 1440×900 viewport. At 900×360 with a 1/5 save, the heading, summary, both buttons, warning, and sound line must all be visible, with no horizontal or vertical page scroll and no clipped text or borders. Use short-height media rules if needed.
+- No extra blocking loading screen beyond this title card; after Continue/New Game the game begins immediately.
+
+### Continue
+
+- No save: disabled. Never begin a run from disabled Continue.
+- 0/5 save: enabled; restores 0/5; keeps mute; leaves the save unchanged (one save key, no duplicate entries).
+- N/5 save: restores N/5; keeps mute; leaves the save unchanged.
+- Continue must not create a second save or append duplicate stone IDs to `taken`.
+- Continue is not a New Game: it must not clear or rewrite the run.
+
+### New Game
+
+With an existing save, New Game must:
+
+- save/clear only that build’s run (`caveCity.2d.save.v1` in the 2D build);
+- preserve `caveCity.settings.v1` and the other build’s save;
+- set the one-time title skip and start a fresh run at 0/5;
+- skip the title on its immediate reload, then allow the title to appear again on a later normal reload;
+- leave exactly one fresh 0/5 save, with no old entries and no duplicate save key.
+
+Clicking New Game from the no-save title must simply start a 0/5 run. With both builds present, New Game in the 2D build must not touch `caveCity.3d.save.v1`.
+
+### Required acceptance tests for Task 1
+
+1. Fresh profile: title card appears; Continue disabled; `No journey yet.`; New Game starts a 0/5 run and writes one 0/5 save.
+2. Enable mute; reload: title shows `CONTINUE — 0 / 5` and `M — SOUND: OFF`; Continue restores 0/5, keeps mute, and leaves exactly one save with no duplicates.
+3. Collect exactly one stone; reload: title shows `CONTINUE — 1 / 5`; Continue restores 1/5; save has `taken: [1]` once; mute remains.
+4. New Game from the 1/5 save: title is skipped on the immediate reload, count is 0/5, the old 1/5 save is gone, the fresh 0/5 save exists, mute remains, and no duplicate save is created.
+5. Smash the Mammoth Market pot and reload: the pot stone cannot be collected twice and the count is stable.
+6. Bonk the Rival Caveman, collect the fifth stone, reload: the fifth does not reappear or disappear; the count is stable. At 5/5 + win, reload shows `CONTINUE — COMPLETE`; at 4/5, never `COMPLETE`.
+7. Visit each district, reload: already-seen zone toasts do not replay.
+8. At a true 900×360 viewport, with a 1/5 save, the title card has no clipping and no page scrolling. Repeat at 1440×900.
+9. Normal play and reload have zero console/runtime errors.
+10. The 2D file is fully self-contained: no external assets, fonts, images, audio, or CDN libraries.
+
+## Task 1 definition of done
+
+The result must be a complete, playable 2D Cave City game with all four districts, all five NPCs, all five fire-stones, the full controls, HUD, minimap, audio, title card, persistence, and the acceptance tests above. There must be no placeholders or omitted features.
+
+## Task 1 return format
+
+Return only the complete, runnable 2D `index.html` inside a single ```html code block. No placeholders, no omissions, no separate explanation file.
+
+---
+
+# Task 2 — 3D Cave City upgrade
+
+Keep the passing 2D build and add the 3D build alongside it.
+
+## Before changing any code
+
+1. Copy the passing Task 1 `index.html` to `cave-city-2d.html`.
+2. Keep that copy complete, runnable, and on the 2D persistence key `caveCity.2d.save.v1`.
+3. Do not delete, overwrite, or regress `cave-city-2d.html` while producing the 3D build.
+4. Upgrade `index.html` in place to the 3D version. The 3D run uses `caveCity.3d.save.v1`.
+
+## Technology & rendering constraints
+
+- Use Three.js loaded from this exact single `<script>` tag:
+  `<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"></script>`
+- Do NOT import any external addons (`OrbitControls`, loaders), models, images, fonts, or audio files. Build all 3D geometry procedurally with Three.js primitives (`BoxGeometry`, `CylinderGeometry`, `ConeGeometry`, `SphereGeometry`, `OctahedronGeometry`, `PlaneGeometry`, `THREE.Group`), procedural pixel-art `THREE.CanvasTexture`s (with `magFilter = THREE.NearestFilter` and `minFilter = THREE.NearestFilter` for a crisp voxel/HD-2D pixel-art look), and your procedural 8-bit Web Audio SFX.
+- Full-viewport dark layout (`margin: 0; overflow: hidden`) with a responsive WebGL renderer (`antialias: true`, `PCFSoftShadowMap`, `setPixelRatio(Math.min(devicePixelRatio, 2))`). Handle window resize cleanly (renderer size + camera aspect).
+- Lighting performance guardrail (must stay a smooth 60 FPS everywhere): use one `HemisphereLight` + one warm shadow-casting `DirectionalLight` + subtle warm cave fog `THREE.FogExp2`. Make campfires, embers, crystals, hearths, and torches glow with emissive materials (`emissive` + `emissiveIntensity`). Use AT MOST 4–6 `PointLight`s in total, created once as a pool and repositioned each frame to the nearest campfires/crystals around the player with a gentle flicker; never create a `PointLight` per campfire, crystal, or torch, and never create lights inside the render loop.
+- No pointer lock.
+- **Startup:** show the required Continue/New Game title card on every normal load, with the same behavior as Task 1. After Continue or New Game, play begins immediately; no extra loading screen.
+- Ensure zero console or runtime errors.
+
+## 3D camera (pulled back; never clipped into the caveman’s back)
+
+- Angled third-person chase camera that sits roughly 9–12 world units behind and 6–8 world units above the caveman (assume the caveman is about 2 units tall), looking at a point slightly ahead of his torso, with smooth `lerp` follow.
+- From frame 1 the ENTIRE caveman from head to feet must be clearly visible in the lower-middle of the screen, together with the surrounding paths, district landmarks, nearby NPCs, and breakable pots.
+- The camera must never sit inside or just behind the caveman’s head or back, and must never be blocked by his body.
+- Scroll-wheel zoom clamped to a camera distance of 7–24 units; `Q`/`E` (hold to smoothly rotate left/right) or right-click drag to rotate the camera yaw (suppress the context menu). No pointer lock. Movement always aligns cleanly with the current camera facing.
+
+## 3D world conversion (preserve the Cave City layout & all 4 districts)
+
+Convert the 2D tilemap and all 4 named districts into rich 3D terrain and structures with solid 3D collision and zone-entry toasts:
+
+1. **Torchlit Plaza** — stone-tiled central plaza, glowing 3D campfires with animated emissive flame meshes and rising 3D ember cubes; carved cave walls framing the city.
+2. **Mammoth Market** — 3D wooden market stalls with striped fabric canopies, rugs, and 3D breakable clay pots/crates that shatter into bouncing 3D debris cubes when bonked.
+3. **Crystal Pond** — animated shimmering underground water surface, glowing translucent emissive 3D crystal clusters in cyan/violet, stepping stones, and low 3D rocks/mud puddles you can jump over.
+4. **Chief’s Rock Hall** — tall carved stone pillars, bone banners, and a grand glowing hearth.
+
+## Unmistakable articulated 3D caveman characters (never plain brown boxes or cylinders)
+
+- Every character is a `THREE.Group` of many separate parts (head, face, hair, torso, two arms, two legs, feet, accessories) with animated swinging arms and legs when walking and a soft dark ground contact shadow disc under the feet.
+- **Player caveman:** shaggy multi-piece dark hair and beard (several overlapping blocks/cones, optionally a bone hairpin), warm tan skin head with a clearly visible brow ridge and eyes, a spotted orange-brown leopard-pelt one-shoulder tunic (procedural `CanvasTexture` with dark spots, `NearestFilter`), swinging bare tan arms and legs, and a chunky knotted wooden club (thick tapered shaft with knot bumps) held in his right hand that visibly swings in a wide 3D arc on `J` / Left Click.
+- **5 distinct 3D NPCs**, each instantly recognizable by silhouette and colour:
+  - Village Chief — white bone headdress + fur cape.
+  - Firekeeper — warm ash/ember tunic + fire staff with an emissive flame tip.
+  - Rock Merchant — headband + market apron.
+  - Cave Guard — horned stone helmet + glowing emissive torch-baton.
+  - Rival Caveman — darker spiked shaggy hair + bone necklace + his own club.
+
+## Controls & gameplay (keep full feature parity with Task 1)
+
+- Keep the exact same controls and mechanics working in 3D:
+  - `WASD` / Arrow keys to move, `Shift` to sprint, smooth character facing rotation.
+  - `Space` to jump with a true 3D parabolic jump height arc (clearing low rocks, puddles, and crates).
+  - `J` or Left Click to swing the 3D wooden club in a visible arc — smashes 3D pots/crates and bonks NPCs with 3D knockback, white hit-flash, floating `"BONK!"` / `"OOGA!"` popups, and their original reactions (villagers flee briefly, Cave Guard chases briefly, Rival Caveman drops a Golden Fire-Stone on first bonk).
+  - `F` near an NPC to Talk / Interact, opening the classic bottom-screen Pokémon-style bordered dialogue box with typewriter text (`F` or `Space` to advance/close). Talk moves from `E` to `F` in 3D so `E` is free for camera rotation.
+- Mini-quest: Keep all 5 Golden Fire-Stones as bobbing, spinning glowing emissive 3D crystal pickups in the same 5 locations (including inside a breakable pot, across a jumpable obstacle, and dropped by the Rival Caveman), plus the 5/5 celebration banner + 8-bit victory fanfare, and an `M` mute toggle.
+
+## High-contrast readable HUD (native-resolution HTML/CSS overlay, never drawn into the 3D scene or a low-res canvas)
+
+- Absolutely positioned HTML/CSS elements above the WebGL canvas showing: the current zone name, a `0/5` Fire-Stones counter, a 2D corner minimap (small native-resolution `<canvas>`) showing the player and uncollected stones, the classic bordered bottom-screen Pokémon dialogue box on `F`, and a controls legend including `F Talk · Q/E Rotate · Scroll Zoom · M Mute`.
+- All HUD text is at least 12px, light text on a dark translucent pill/panel backdrop with background opacity at least 0.85, so it stays crisp and readable over any scene.
+
+## 3D persistence & title-card contract
+
+The same persistence and title-card contract from Task 1 applies to the 3D build, with these differences:
+
+- The 3D run saves to `caveCity.3d.save.v1`; the 2D file keeps `caveCity.2d.save.v1`.
+- The shared mute remains `caveCity.settings.v1`; changing it in either build is visible in both after reload.
+- The title card subtitle is `3D · TORCHLIT PLAZA`; otherwise the layout, Continue/New Game rules, warning, sound line, keyboard behavior, and 900×360/1440×900 fit requirements are the same.
+- Save and restore the exact 3D stone IDs, won state, seen hints, pot state, and rival-fifth state in 3D coordinates.
+- New Game in the 3D build must clear only `caveCity.3d.save.v1`; it must preserve `caveCity.2d.save.v1`, the shared mute, and the retained 2D file.
+- Continue from a 0/5 3D save must restore 0/5, keep mute, and leave exactly one 3D save with no duplicate entries.
+- The title card still appears on a normal load even though the game boots to the title; no pointer lock and no additional loading screen.
+
+## Required acceptance tests for Task 2
+
+1. Confirm `cave-city-2d.html` exists, is complete, and still runs with all Task 1 behavior and the 2D save key.
+2. Fresh 3D load: title card appears; Continue disabled with no save; New Game starts 0/5 and writes one 3D save.
+3. Enable mute; reload: title shows `CONTINUE — 0 / 5` and `M — SOUND: OFF`; Continue restores 0/5, keeps mute, and leaves one 3D save with no duplicates.
+4. Collect one 3D stone; reload: `CONTINUE — 1 / 5`; Continue restores 1/5; `taken: [1]` once; mute remains.
+5. With both builds holding saves, New Game in 3D clears only the 3D run; the 2D save and retained 2D file remain intact; mute remains. New Game in 2D must likewise leave the 3D save intact.
+6. Smash the 3D pot and collect the fifth stone; reload: the pot stone and fifth stone cannot duplicate or disappear; the 3D save restores the exact state. At 5/5 + win, reload shows `CONTINUE — COMPLETE`; at 4/5, never `COMPLETE`.
+7. Visit each 3D district, reload: seen hints do not replay.
+8. At a true 900×360 viewport, the 3D title card has no clipping and no page scrolling; repeat at 1440×900.
+9. Normal 3D play and reload have zero console/runtime errors.
+10. The 3D build uses only the exact Three.js CDN tag above; no other external assets, fonts, images, audio, addons, models, or loaders.
+
+## Task 2 definition of done
+
+Both `cave-city-2d.html` and `index.html` must exist, be complete and runnable, preserve their original feature sets, and pass the persistence/title-card tests above. The 2D build must not be lost when the 3D upgrade is produced.
+
+## Task 2 return format
+
+Return the complete 3D `index.html` in a single ```html code block. Confirm that `cave-city-2d.html` remains in the workspace as the complete retained 2D build. Do not delete or omit the 2D file. No placeholders or omissions.
