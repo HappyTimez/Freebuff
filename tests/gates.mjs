@@ -482,6 +482,178 @@ async function runContractExtras(browser, origin, build) {
   await context.close();
 }
 
+/* ---------------- title layout, keyboard, and seen zone hints ---------------- */
+
+const TITLE_ELEMENT_IDS = ['titleCard', 'titleName', 'titleSave', 'continueBtn', 'newBtn', 'titleWarn', 'titleSound'];
+
+/** The prompt requires the whole card to fit a true 900x360 viewport with a 1/5 save. */
+async function runTitleAt900(browser, origin, build) {
+  console.log(`\n${build.label} — title card at 900×360 with a 1/5 save`);
+  const context = await browser.newContext({ viewport: { width: 900, height: 360 } });
+  const page = await context.newPage();
+  await page.goto(`${origin}/${build.file}`, { waitUntil: 'load' });
+  await page.evaluate(([k, v]) => localStorage.setItem(k, JSON.stringify(v)), [build.key, makeSave(build, [1])]);
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForSelector('#continueBtn');
+  await page.waitForTimeout(250);
+
+  const m = await page.evaluate((ids) => {
+    const vw = innerWidth;
+    const vh = innerHeight;
+    const out = {};
+    for (const id of ids) {
+      const el = document.getElementById(id);
+      if (!el) {
+        out[id] = null;
+        continue;
+      }
+      const r = el.getBoundingClientRect();
+      const cs = getComputedStyle(el);
+      out[id] = {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+        visible: r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity) > 0,
+      };
+    }
+    const card = document.getElementById('titleCard');
+    return {
+      vw,
+      vh,
+      out,
+      pageScroll: {
+        sw: document.documentElement.scrollWidth,
+        cw: document.documentElement.clientWidth,
+        sh: document.documentElement.scrollHeight,
+        ch: document.documentElement.clientHeight,
+      },
+      card: { sh: card.scrollHeight, ch: card.clientHeight, sw: card.scrollWidth, cw: card.clientWidth },
+    };
+  }, TITLE_ELEMENT_IDS);
+
+  const offscreen = TITLE_ELEMENT_IDS.filter((id) => {
+    const r = m.out[id];
+    return !r || !r.visible || r.left < -0.5 || r.top < -0.5 || r.right > m.vw + 0.5 || r.bottom > m.vh + 0.5;
+  });
+  check(
+    build.label,
+    'every title element fits inside 900×360',
+    offscreen.length === 0,
+    offscreen.length ? `outside or hidden: ${offscreen.join(', ')}` : `${m.vw}×${m.vh}`,
+  );
+  check(
+    build.label,
+    'the 900×360 page does not scroll',
+    m.pageScroll.sw <= m.pageScroll.cw && m.pageScroll.sh <= m.pageScroll.ch,
+    `scroll ${m.pageScroll.sw}×${m.pageScroll.sh} vs client ${m.pageScroll.cw}×${m.pageScroll.ch}`,
+  );
+  check(
+    build.label,
+    'the title card is not clipped internally',
+    m.card.sh <= m.card.ch + 1 && m.card.sw <= m.card.cw + 1,
+    `content ${m.card.sw}×${m.card.sh} in box ${m.card.cw}×${m.card.ch}`,
+  );
+
+  await context.close();
+}
+
+/** Native Tab between the buttons, Enter/Space activation, and the focus the card starts with. */
+async function runTitleKeyboard(browser, origin, build) {
+  console.log(`\n${build.label} — title keyboard`);
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+  const active = () => page.evaluate(() => document.activeElement?.id ?? '(none)');
+
+  await page.goto(`${origin}/${build.file}`, { waitUntil: 'load' });
+  await page.evaluate(() => localStorage.clear());
+  await page.evaluate(([k, v]) => localStorage.setItem(k, JSON.stringify(v)), [build.key, makeSave(build, [1])]);
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForSelector('#continueBtn');
+
+  check(build.label, 'Continue is focused when a save exists', (await active()) === 'continueBtn', await active());
+
+  await page.keyboard.press('Tab');
+  const afterTab = await active();
+  await page.keyboard.press('Shift+Tab');
+  const afterShiftTab = await active();
+  check(
+    build.label,
+    'Tab and Shift+Tab move between the title buttons',
+    afterTab === 'newBtn' && afterShiftTab === 'continueBtn',
+    `Tab→${afterTab}, Shift+Tab→${afterShiftTab}`,
+  );
+
+  await page.keyboard.press('Enter');
+  const enteredContinue = await waitTitleHidden(page).then(() => true).catch(() => false);
+  check(
+    build.label,
+    'Enter activates the focused Continue button',
+    enteredContinue && (await text(page, '#stoneCount')) === '1/5',
+    `count=${await text(page, '#stoneCount')}`,
+  );
+
+  await page.reload({ waitUntil: 'load' }); // title again, with the 1/5 save written on pagehide
+  await page.waitForSelector('#continueBtn');
+  await page.keyboard.press('Tab');
+  const focused = await active();
+  const nav = page.waitForEvent('load', { timeout: 8000 }).catch(() => null);
+  await page.keyboard.press('Space');
+  await nav;
+  await page.waitForTimeout(400);
+  const freshSave = await readSave(page, build.key);
+  check(
+    build.label,
+    'Space activates New Game and clears the run',
+    focused === 'newBtn' && (await isTitleHidden(page)) && (await text(page, '#stoneCount')) === '0/5' && (freshSave?.taken ?? []).length === 0,
+    `focused=${focused} count=${await text(page, '#stoneCount')} taken=${JSON.stringify(freshSave?.taken)}`,
+  );
+
+  await context.close();
+}
+
+/** A zone hint that is already in seenHints must not toast again after reload. */
+async function runSeenZoneHints(browser, origin, build) {
+  console.log(`\n${build.label} — seen zone hints`);
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+  const toast = () =>
+    page.evaluate(() => ({
+      shown: document.getElementById('toast').classList.contains('show'),
+      text: document.getElementById('toast').textContent.trim(),
+    }));
+
+  await page.goto(`${origin}/${build.file}`, { waitUntil: 'load' });
+  await page.evaluate(() => localStorage.clear());
+  await page.reload({ waitUntil: 'load' });
+  await page.click('#newBtn');
+  await waitTitleHidden(page);
+  const first = await toast();
+  check(build.label, 'the first run shows the spawn zone toast', first.shown && first.text.length > 0, `${first.shown} "${first.text}"`);
+
+  await page.waitForTimeout(2600); // let the toast expire
+  await forceSave(page);
+  const saved = await readSave(page, build.key);
+  const zoneKey = `zone:${first.text}`;
+  const matching = (saved?.seenHints ?? []).filter((h) => h === zoneKey);
+  check(build.label, 'seenHints records the zone key once', matching.length === 1, JSON.stringify(saved?.seenHints));
+
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForSelector('#continueBtn');
+  await page.click('#continueBtn');
+  await waitTitleHidden(page);
+  await page.waitForTimeout(900);
+  const second = await toast();
+  check(
+    build.label,
+    'a seen zone hint does not re-toast after reload',
+    !second.shown,
+    `shown=${second.shown} "${second.text}"`,
+  );
+
+  await context.close();
+}
+
 /* --------------------------- cross-build New Game --------------------------- */
 
 async function runNewGameScope(browser, origin) {
@@ -578,6 +750,9 @@ try {
   console.log(`Serving ${ROOT} at ${origin}`);
   for (const build of BUILDS) await runBuild(browser, origin, build);
   for (const build of BUILDS) await runContractExtras(browser, origin, build);
+  for (const build of BUILDS) await runTitleAt900(browser, origin, build);
+  for (const build of BUILDS) await runTitleKeyboard(browser, origin, build);
+  for (const build of BUILDS) await runSeenZoneHints(browser, origin, build);
   await runNewGameScope(browser, origin);
 } finally {
   await browser.close();

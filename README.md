@@ -39,6 +39,6 @@ npx playwright install chromium
 npm run test:gates
 ```
 
-It covers the title card with and without a save, the exact save keys and shape, 0/5 → 5/5 with the win banner, reload → Continue for 0/5, 1/5, 4/5 and a completed run, New Game clearing only its own build and keeping the shared mute, the Mammoth Market pot double-collect, the dropped fifth stone restoring at its saved position, and a clean console. The pot and fifth position gates read the builds' `window.CaveCity2D` / `window.CaveCity` debug handles and report SKIP rather than fail when a build exposes none.
+It covers the title card with and without a save, the card fitting a true 900×360 viewport with a 1/5 save (no page scroll, no clipped content), Tab/Enter/Space activation of the title buttons, the exact save keys and shape, 0/5 → 5/5 with the win banner, reload → Continue for 0/5, 1/5, 4/5 and a completed run, seen zone hints not re-toasting after reload, New Game clearing only its own build and keeping the shared mute, the Mammoth Market pot double-collect, the dropped fifth stone restoring at its saved position, and a clean console. The pot and fifth position gates read the builds' `window.CaveCity2D` / `window.CaveCity` debug handles and report SKIP rather than fail when a build exposes none.
 
 GitHub Actions runs the same command on every push to `main` (`.github/workflows/gates.yml`).
