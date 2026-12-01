@@ -35,6 +35,7 @@ const BUILDS = [
     // on top of the player so the real pickup loop collects it.
     spawn: { x: 40 * 16 + 8, y: 36 * 16 + 8 },
     fifth: ['x', 'y'],
+    fifthOffset: { x: 140, y: 0 },
   },
   {
     id: '3d',
@@ -43,6 +44,7 @@ const BUILDS = [
     key: 'caveCity.3d.save.v1',
     spawn: { x: 1, z: 9 }, // wx(36), wz(34) with CELL 2, GW 72, GH 60
     fifth: ['x', 'z'],
+    fifthOffset: { x: 6, z: 0 },
   },
 ];
 
@@ -94,6 +96,11 @@ function check(build, gate, pass, detail = '') {
   console.log(`  ${mark}  ${gate}${suffix}`);
 }
 
+function skip(build, gate, reason) {
+  results.push({ build, gate, pass: null, detail: reason });
+  console.log(`  SKIP  ${gate}  (${reason})`);
+}
+
 const text = async (page, selector) => (await page.textContent(selector))?.replace(/\s+/g, ' ').trim() ?? '';
 const readSave = (page, key) =>
   page.evaluate((k) => {
@@ -105,12 +112,17 @@ const readSave = (page, key) =>
     }
   }, key);
 
-function makeSave(build, taken, { won = false, fifthDropped = false } = {}) {
+function makeSave(build, taken, { won = false, fifthDropped = false, fifthPos = null } = {}) {
+  const pos = fifthPos ?? build.spawn;
   const fifth = fifthDropped
-    ? Object.fromEntries([['dropped', true], ...build.fifth.map((axis) => [axis, build.spawn[axis]])])
+    ? Object.fromEntries([['dropped', true], ...build.fifth.map((axis) => [axis, pos[axis]])])
     : { dropped: false };
   return { v: 1, taken, won, seenHints: [], pot2: taken.includes(2), fifth };
 }
+
+/** A dropped fifth-stone position offset from the spawn, so it is never auto-collected. */
+const droppedFifthPos = (build) =>
+  Object.fromEntries(build.fifth.map((axis) => [axis, build.spawn[axis] + build.fifthOffset[axis]]));
 
 /** Force the game's own visibilitychange save without navigating away. */
 async function forceSave(page) {
@@ -293,6 +305,183 @@ async function runBuild(browser, origin, build) {
   await context.close();
 }
 
+/* ------------------- contract cases: the pot and the fifth ------------------- */
+
+/**
+ * Reads world state through the debug handle each build exposes (window.CaveCity2D /
+ * window.CaveCity). Position and hidden/taken state are not observable through the
+ * save or the HUD, so these gates skip when a build exposes no handle.
+ */
+const readWorld = (page, id) =>
+  page.evaluate((id) => {
+    const count = document.getElementById('stoneCount')?.textContent?.trim();
+    if (id === '2d') {
+      const g = window.CaveCity2D;
+      if (!g) return { missing: true };
+      const pot = (g.breakables || []).find((b) => b.stoneId === 2) || null;
+      const pick = (sid) => {
+        const s = (g.stones || []).find((x) => x.id === sid);
+        return s ? { taken: !!s.taken, hidden: !!s.hiddenInPot, x: s.x, y: s.y } : null;
+      };
+      return {
+        count,
+        pot: pot ? { broken: !!pot.broken, x: pot.x, y: pot.y } : null,
+        stone2: pick(2),
+        stone5: pick(5),
+        stone2Count: (g.stones || []).filter((x) => x.id === 2).length,
+        stone5Count: (g.stones || []).filter((x) => x.id === 5).length,
+      };
+    }
+    const g = window.CaveCity;
+    if (!g) return { missing: true };
+    const pot = (g.state?.breakables || []).find((b) => b.stoneId === 2) || null;
+    const pick = (sid) => {
+      const s = (g.state?.stones || []).find((x) => x.id === sid);
+      return s ? { taken: !!s.taken, hidden: !!s.hidden, x: s.x, y: s.z } : null;
+    };
+    return {
+      count,
+      pot: pot ? { broken: !!pot.broken, x: pot.x, y: pot.z } : null,
+      stone2: pick(2),
+      stone5: pick(5),
+      stone2Count: (g.state?.stones || []).filter((x) => x.id === 2).length,
+      stone5Count: (g.state?.stones || []).filter((x) => x.id === 5).length,
+    };
+  }, id);
+
+const teleportPlayer = (page, id, x, y) =>
+  page.evaluate(
+    ([id, x, y]) => {
+      if (id === '2d') {
+        const p = window.CaveCity2D.player;
+        p.x = x;
+        p.y = y;
+      } else {
+        const p = window.CaveCity.player;
+        p.x = x;
+        p.z = y;
+      }
+    },
+    [id, x, y],
+  );
+
+const waitCount = (page, value, timeout = 5000) =>
+  page
+    .waitForFunction((v) => document.getElementById('stoneCount')?.textContent?.trim() === v, value, { timeout })
+    .then(() => true)
+    .catch(() => false);
+
+async function runContractExtras(browser, origin, build) {
+  console.log(`\n${build.label} — pot and fifth contract cases`);
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+
+  await page.goto(`${origin}/${build.file}`, { waitUntil: 'load' });
+  await page.evaluate(() => localStorage.clear());
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForSelector('#continueBtn');
+
+  /** Seed a save from the title screen (never mid-run, where pagehide would overwrite it). */
+  const loadTitleWith = async (save) => {
+    await page.reload({ waitUntil: 'load' });
+    await page.waitForSelector('#continueBtn');
+    await page.evaluate(([k, v]) => localStorage.setItem(k, JSON.stringify(v)), [build.key, save]);
+    await page.reload({ waitUntil: 'load' });
+    await page.waitForSelector('#continueBtn');
+  };
+
+  const spawnY = build.spawn[build.fifth[1]];
+
+  /* --- pot2 with an uncollected stone: broken pot, released stone, no second stone --- */
+  await loadTitleWith({ ...makeSave(build, []), pot2: true });
+  await page.click('#continueBtn');
+  await waitTitleHidden(page);
+  await page.waitForTimeout(400);
+  const potWorld = await readWorld(page, build.id);
+
+  if (potWorld.missing) {
+    skip(build.label, 'pot2 restores a broken pot and its released stone', 'no debug handle exposed');
+    skip(build.label, 'the released pot stone can be collected', 'no debug handle exposed');
+    skip(build.label, 'the pot stone can be collected only once', 'no debug handle exposed');
+    skip(build.label, 'the pot never yields a second stone', 'no debug handle exposed');
+  } else {
+    const atPot =
+      potWorld.stone2 &&
+      Math.abs(potWorld.stone2.x - potWorld.pot.x) <= 1 &&
+      Math.abs(potWorld.stone2.y - potWorld.pot.y) <= 1;
+    check(
+      build.label,
+      'pot2 restores a broken pot and its released stone',
+      potWorld.pot?.broken === true && potWorld.stone2?.taken === false && potWorld.stone2?.hidden === false && atPot && potWorld.count === '0/5',
+      `pot broken=${potWorld.pot?.broken} stone2=${JSON.stringify(potWorld.stone2)} count=${potWorld.count}`,
+    );
+
+    const potStone = { x: potWorld.stone2.x, y: potWorld.stone2.y };
+    await teleportPlayer(page, build.id, potStone.x, potStone.y);
+    const collected = await waitCount(page, '1/5');
+    check(build.label, 'the released pot stone can be collected', collected, await text(page, '#stoneCount'));
+
+    // Leave and come back to the same broken pot: it must not award a second stone.
+    await teleportPlayer(page, build.id, build.spawn.x, spawnY);
+    await page.waitForTimeout(250);
+    await teleportPlayer(page, build.id, potStone.x, potStone.y);
+    await page.waitForTimeout(700);
+    await forceSave(page);
+    const potSave = await readSave(page, build.key);
+    const afterPot = await readWorld(page, build.id);
+    check(
+      build.label,
+      'the pot stone can be collected only once',
+      afterPot.count === '1/5' && JSON.stringify(potSave?.taken) === '[2]',
+      `count=${afterPot.count} taken=${JSON.stringify(potSave?.taken)}`,
+    );
+    check(
+      build.label,
+      'the pot never yields a second stone',
+      afterPot.stone2Count === 1 && afterPot.stone2?.taken === true && afterPot.pot?.broken === true,
+      `stone2 objects=${afterPot.stone2Count} taken=${afterPot.stone2?.taken} pot broken=${afterPot.pot?.broken}`,
+    );
+  }
+
+  /* --- a dropped but uncollected fifth stone restores at its saved position --- */
+  const droppedAt = droppedFifthPos(build);
+  await loadTitleWith(makeSave(build, [], { fifthDropped: true, fifthPos: droppedAt }));
+  await page.click('#continueBtn');
+  await waitTitleHidden(page);
+  await page.waitForTimeout(500);
+  const restoredCount = await text(page, '#stoneCount');
+  await forceSave(page);
+  const restoredSave = await readSave(page, build.key);
+  const [ax, ay] = build.fifth;
+  const restoredAt =
+    restoredSave?.fifth?.dropped === true &&
+    Math.abs(restoredSave.fifth[ax] - droppedAt[ax]) <= 0.5 &&
+    Math.abs(restoredSave.fifth[ay] - droppedAt[ay]) <= 0.5;
+  check(
+    build.label,
+    'a dropped fifth stone restores at its saved position',
+    restoredAt && restoredCount === '0/5',
+    `fifth=${JSON.stringify(restoredSave?.fifth)} seeded=${JSON.stringify(droppedAt)} count=${restoredCount}`,
+  );
+
+  /* --- a taken fifth stone is never collectible again, at any position --- */
+  await loadTitleWith(makeSave(build, [5], { fifthDropped: true, fifthPos: build.spawn }));
+  await page.click('#continueBtn');
+  await waitTitleHidden(page);
+  await page.waitForTimeout(800);
+  const takenCount = await text(page, '#stoneCount');
+  await forceSave(page);
+  const takenSave = await readSave(page, build.key);
+  check(
+    build.label,
+    'a taken fifth stone stays collected and is never re-collected',
+    takenCount === '1/5' && JSON.stringify(takenSave?.taken) === '[5]',
+    `count=${takenCount} taken=${JSON.stringify(takenSave?.taken)}`,
+  );
+
+  await context.close();
+}
+
 /* --------------------------- cross-build New Game --------------------------- */
 
 async function runNewGameScope(browser, origin) {
@@ -388,6 +577,7 @@ let failed = 0;
 try {
   console.log(`Serving ${ROOT} at ${origin}`);
   for (const build of BUILDS) await runBuild(browser, origin, build);
+  for (const build of BUILDS) await runContractExtras(browser, origin, build);
   await runNewGameScope(browser, origin);
 } finally {
   await browser.close();
@@ -395,11 +585,16 @@ try {
 }
 
 const total = results.length;
-const passed = results.filter((r) => r.pass).length;
-failed = total - passed;
-console.log(`\n${passed}/${total} gates passed${failed ? ` — ${failed} failed` : ''}`);
+const passed = results.filter((r) => r.pass === true).length;
+const skipped = results.filter((r) => r.pass === null).length;
+failed = results.filter((r) => r.pass === false).length;
+console.log(
+  `\n${passed}/${total} gates passed${skipped ? `, ${skipped} skipped` : ''}${failed ? ` — ${failed} failed` : ''}`,
+);
 if (failed) {
   console.log('\nFailures:');
-  for (const r of results.filter((x) => !x.pass)) console.log(`  - ${r.build}: ${r.gate}${r.detail ? ` (${r.detail})` : ''}`);
+  for (const r of results.filter((x) => x.pass === false)) {
+    console.log(`  - ${r.build}: ${r.gate}${r.detail ? ` (${r.detail})` : ''}`);
+  }
 }
 process.exit(failed ? 1 : 0);
