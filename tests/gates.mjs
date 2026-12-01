@@ -1046,17 +1046,16 @@ try {
   console.log(`Serving ${ROOT} at ${origin}`);
   runScannerSelfCheck();
 
-  // Each build's sections run in order, but the two builds run concurrently: they use
-  // separate browser contexts and only the cross-build scope below needs them serialised.
-  const perBuild = async (build) => {
+  // Sequential: running both builds at once contended for the runner's cores and did not
+  // measurably shorten the harness step (296-382s parallel vs 311s sequential).
+  for (const build of BUILDS) {
     await runBuild(browser, origin, build);
     await runContractExtras(browser, origin, build);
     await runTitleAt900(browser, origin, build);
     await runTitleKeyboard(browser, origin, build);
     await runSeenZoneHints(browser, origin, build);
     await runNoExternalRefs(browser, origin, build);
-  };
-  await Promise.all(BUILDS.map(perBuild));
+  }
   await runNewGameScope(browser, origin);
 } finally {
   await browser.close();
