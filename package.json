@@ -1,0 +1,11 @@
+{
+  "name": "cave-city-benchmark",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:gates": "node tests/gates.mjs"
+  },
+  "devDependencies": {
+    "playwright": "^1.65.1"
+  }
+}
