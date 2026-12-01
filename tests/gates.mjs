@@ -42,6 +42,15 @@ const BUILDS = [
     // and a legal approach point just outside its ellipse, reached before walking in.
     districtTarget: { x: 62 * 16 + 8, y: 50 * 16 + 8 },
     districtApproach: { x: 46 * 16 + 8, y: 40 * 16 + 8 },
+    // This map's districts in tile units. The walk coordinates above only mean something
+    // on this layout, so they are compared against the parsed DISTRICTS table: a match
+    // makes a district-less walk a regression, a mismatch makes it a different map.
+    districts: [
+      { name: 'TORCHLIT PLAZA', cx: 40, cz: 33, rx: 12.5, rz: 9.5 },
+      { name: 'MAMMOTH MARKET', cx: 14, cz: 12, rx: 11, rz: 9.5 },
+      { name: 'CRYSTAL POND', cx: 64, cz: 16, rx: 12, rz: 10 },
+      { name: "CHIEF'S ROCK HALL", cx: 62, cz: 50, rx: 12, rz: 10 },
+    ],
   },
   {
     id: '3d',
@@ -56,6 +65,12 @@ const BUILDS = [
     // Chief's Rock Hall centre in world units: wx(58), wz(45); approach just outside it.
     districtTarget: { x: 45, y: 31 },
     districtApproach: { x: 27.5, y: 19.75 },
+    districts: [
+      { name: 'TORCHLIT PLAZA', cx: 36, cz: 30, rx: 11.5, rz: 9.5 },
+      { name: 'MAMMOTH MARKET', cx: 11, cz: 10, rx: 10, rz: 9, shape: 'r', rect: { x0: 3, z0: 3, x1: 19, z1: 17 } },
+      { name: 'CRYSTAL POND', cx: 58, cz: 14, rx: 10, rz: 8 },
+      { name: "CHIEF'S ROCK HALL", cx: 58, cz: 45, rx: 11, rz: 9 },
+    ],
   },
 ];
 
@@ -431,10 +446,65 @@ const readPlayer = (page, id) =>
     };
   }, id);
 
+/** Parses a build's DISTRICTS table, so the signature check ignores quoting and spacing. */
+function parseDistricts(source) {
+  const block = source.match(/DISTRICTS\s*=\s*\[([\s\S]*?)\];/);
+  if (!block) return null;
+  const entries = [];
+  for (const match of block[1].matchAll(/\{([^{}]*)\}/g)) {
+    const body = match[1];
+    const name = body.match(/name:\s*(['"])(.*?)\1/);
+    const num = (re) => {
+      const hit = body.match(re);
+      return hit ? Number(hit[1]) : null;
+    };
+    const entry = {
+      name: name ? name[2] : null,
+      cx: num(/\bcx:\s*(-?[\d.]+)/),
+      cz: num(/\b(?:cy|cz):\s*(-?[\d.]+)/),
+      rx: num(/\brx:\s*(-?[\d.]+)/),
+      rz: num(/\b(?:ry|rz):\s*(-?[\d.]+)/),
+      shape: body.match(/\bshape:\s*(['"])(.*?)\1/)?.[2] ?? null,
+      rect: ['x0', 'z0', 'x1', 'z1'].every((k) => new RegExp(`\\b${k}:`).test(body))
+        ? {
+            x0: num(/\bx0:\s*(-?[\d.]+)/),
+            z0: num(/\bz0:\s*(-?[\d.]+)/),
+            x1: num(/\bx1:\s*(-?[\d.]+)/),
+            z1: num(/\bz1:\s*(-?[\d.]+)/),
+          }
+        : null,
+    };
+    if (entry.name && [entry.cx, entry.cz, entry.rx, entry.rz].every((v) => v !== null)) entries.push(entry);
+  }
+  return entries;
+}
+
+/** True only when the source's districts are this map's, so the walk coordinates apply. */
+function mapSignature(source, build) {
+  const found = parseDistricts(source);
+  if (!found) return { same: false, why: 'no DISTRICTS table in the source' };
+  if (found.length !== build.districts.length) {
+    return { same: false, why: `${found.length} districts instead of ${build.districts.length}` };
+  }
+  for (const want of build.districts) {
+    const got = found.find((d) => d.name === want.name);
+    if (!got) return { same: false, why: `no ${want.name}` };
+    if (got.cx !== want.cx || got.cz !== want.cz || got.rx !== want.rx || got.rz !== want.rz) {
+      return { same: false, why: `${want.name} sits at (${got.cx},${got.cz}) r=(${got.rx},${got.rz})` };
+    }
+    if (want.shape && got.shape !== want.shape) return { same: false, why: `${want.name} changed shape` };
+    if (want.rect && (!got.rect || ['x0', 'z0', 'x1', 'z1'].some((k) => got.rect[k] !== want.rect[k]))) {
+      return { same: false, why: `${want.name} footprint changed` };
+    }
+  }
+  return { same: true };
+}
+
 /**
  * Walks with real key presses toward a target district, steering from the live player
  * position, and stops as soon as the HUD zone name changes. Returns { missing } when the
- * build exposes no debug handle, or { reached } with the new zone (null if it never left).
+ * build exposes no debug handle, or { reached } with the new zone (null if it never left)
+ * plus the position it ended on.
  */
 async function walkToDistrict(page, id, target, originZone, timeoutMs = 45000) {
   const deadline = Date.now() + timeoutMs;
@@ -470,14 +540,14 @@ async function walkToDistrict(page, id, target, originZone, timeoutMs = 45000) {
     if (Math.hypot(next.x - pos.x, next.y - pos.y) < 1.5) {
       stuck += 1;
       sidestep = stuck >= 2; // blocked straight ahead: try sliding along the other axis
-      if (stuck >= 4) return { reached: null };
+      if (stuck >= 4) return { reached: null, end: next };
     } else {
       stuck = 0;
       sidestep = false;
     }
     pos = next;
   }
-  return { reached: crossed(pos.zone) ? pos.zone : null };
+  return { reached: crossed(pos.zone) ? pos.zone : null, end: pos };
 }
 
 async function openContext(browser, viewport) {
@@ -915,26 +985,40 @@ async function runNoExternalRefs(browser, origin, build) {
   // Play phase: start a run and walk into another district, so anything fetched while
   // playing is caught. Only requests added after load count, so a load-time failure is
   // reported once, by the load gate above.
+  const start = await readPlayer(page, build.id);
   const spawnZone = (await text(page, '#zone')).trim();
   await page.click('#newBtn');
   await waitTitleHidden(page);
 
   // Walk in from just outside the target district, so the boundary crossing is real
-  // key-driven movement without a 50-unit trek across the whole map.
-  const start = await readPlayer(page, build.id);
+  // key-driven movement without a 50-unit trek across the whole map. The coordinates are
+  // this map's, so a miss only counts as a regression when the map really is this one.
   if (!start) {
     skip(build.label, 'walking crosses into another district', 'no debug handle exposed');
   } else {
-    await teleportPlayer(page, build.id, build.districtApproach.x, build.districtApproach.y);
+    const signature = mapSignature(source, build);
+    const at = { x: build.spawn.x, y: build.spawn.y ?? build.spawn.z };
+    const spawnMatches = Math.hypot(start.x - at.x, start.y - at.y) < 1;
+    const approach = build.districtApproach;
+
+    await teleportPlayer(page, build.id, approach.x, approach.y);
     await nextFrames(page, 2);
     const walk = await walkToDistrict(page, build.id, build.districtTarget, spawnZone, 15000);
-    const where = `spawn=${spawnZone} approach=(${build.districtApproach.x},${build.districtApproach.y}) reached=${walk.reached ?? 'none'}`;
-    if (walk.reached) {
+    const shifted = walk.end ? Math.hypot(walk.end.x - approach.x, walk.end.y - approach.y) : 0;
+    const where = `spawn=${spawnZone} at=(${start.x},${start.y}) map=${signature.same ? 'this map' : 'differs'} reached=${walk.reached ?? 'none'}`;
+
+    if (walk.missing) {
+      skip(build.label, 'walking crosses into another district', `debug handle disappeared mid-walk (${where})`);
+    } else if (walk.reached) {
       check(build.label, 'walking crosses into another district', true, where);
+    } else if (!signature.same) {
+      skip(build.label, 'walking crosses into another district', `map geometry differs — ${signature.why} (${where})`);
+    } else if (!spawnMatches) {
+      skip(build.label, 'walking crosses into another district', `spawn moved to (${start.x},${start.y}), so this is not the expected map (${where})`);
+    } else if (shifted < 1.5) {
+      skip(build.label, 'walking crosses into another district', `approach point is not walkable in this layout (${where})`);
     } else {
-      // The approach point and district centre are this map's coordinates. A build with
-      // different geometry is not failing the contract, so record a skip instead.
-      skip(build.label, 'walking crosses into another district', `no district reached — map geometry may differ (${where})`);
+      check(build.label, 'walking crosses into another district', false, `districts and spawn match this map, so the missing zone change is a regression (${where})`);
     }
   }
   await nextFrames(page, 5);
