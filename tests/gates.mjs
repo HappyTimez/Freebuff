@@ -816,27 +816,44 @@ async function runNoExternalRefs(browser, origin, build) {
     `${refs.size} refs, ${violations.length} disallowed${violations.length ? `: ${violations.map(([url, kind]) => `${kind}: ${url}`).join(' | ')}` : ''}`,
   );
 
-  // Runtime: catches whatever the page actually fetches on load.
+  // Runtime: catches whatever the page actually fetches, on load and once a run starts.
   const requested = new Set();
   page.on('request', (req) => requested.add(req.url()));
+  const externalRefs = () =>
+    [...requested].filter((url) => !url.startsWith(origin) && !INLINE_SCHEME.test(url)).sort();
+  const disallowed = (urls) => urls.filter((url) => !build.allowedExternal.includes(url));
+
   await page.goto(`${origin}/${build.file}`, { waitUntil: 'load' });
   await nextFrames(page, 3);
-  const external = [...requested]
-    .filter((url) => !url.startsWith(origin) && !INLINE_SCHEME.test(url))
-    .sort();
-  const unexpected = external.filter((url) => !build.allowedExternal.includes(url));
+  const onLoad = externalRefs();
   check(
     build.label,
     'loading the build fetches nothing external beyond the allowlist',
-    unexpected.length === 0,
-    `external: ${external.join(', ') || 'none'}`,
+    disallowed(onLoad).length === 0,
+    `external: ${onLoad.join(', ') || 'none'}`,
   );
 
   if (build.allowedExternal.length) {
     // Keeps the allowlist honest: the 3D build must really load its pinned Three.js.
-    const missing = build.allowedExternal.filter((url) => !external.includes(url));
+    const missing = build.allowedExternal.filter((url) => !onLoad.includes(url));
     check(build.label, 'loads the pinned three.js CDN it declares', missing.length === 0, `missing: ${missing.join(', ') || 'none'}`);
   }
+
+  // Start a run and walk for a moment, so anything fetched during play is seen too.
+  await page.click('#newBtn');
+  await waitTitleHidden(page);
+  await page.keyboard.down('ArrowRight');
+  await nextFrames(page, 40);
+  await page.keyboard.up('ArrowRight');
+  await nextFrames(page, 10);
+  const duringPlay = externalRefs();
+  const playViolations = disallowed(duringPlay);
+  check(
+    build.label,
+    'starting a run fetches nothing external beyond the allowlist',
+    playViolations.length === 0,
+    `external: ${duringPlay.join(', ') || 'none'}`,
+  );
 
   check(build.label, 'no console errors while loading external references', errors.length === 0, errors.slice(0, 3).join(' | '));
 
