@@ -28,3 +28,17 @@ Send `cave-city-prompt-v2.txt` as two messages **in the same conversation**:
 Keeping both tasks in one conversation is the point of the benchmark: it tests whether the agent preserves the artifact it already built instead of regenerating or discarding it. A fresh conversation for Task 2 defeats the test.
 
 Judging is a play-through at 1440×900: walk all four districts, reach 5/5 Fire-Stones, bonk an NPC, reload and take Continue, then start a New Game and confirm it clears only that build's run. The gates in the prompt itself — title card on every normal load, the exact save keys, shared mute, and New Game scope — are the pass criteria.
+
+## Run the judge gate harness
+
+`tests/gates.mjs` automates those gates. It serves this folder, opens both builds at 1440×900 in headless Chromium, and prints a PASS/FAIL line per gate; it exits non-zero if any gate fails.
+
+```sh
+npm ci
+npx playwright install chromium
+npm run test:gates
+```
+
+It covers the title card with and without a save, the exact save keys and shape, 0/5 → 5/5 with the win banner, reload → Continue for 0/5, 1/5, 4/5 and a completed run, New Game clearing only its own build and keeping the shared mute, the Mammoth Market pot double-collect, the dropped fifth stone restoring at its saved position, and a clean console. The pot and fifth position gates read the builds' `window.CaveCity2D` / `window.CaveCity` debug handles and report SKIP rather than fail when a build exposes none.
+
+GitHub Actions runs the same command on every push to `main` (`.github/workflows/gates.yml`).
