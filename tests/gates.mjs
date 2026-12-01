@@ -1163,6 +1163,18 @@ const FIXTURES = [
     expect: 'fail',
     detail: /barely moved from the approach point \(0\.00 tiles\).*regression/,
   },
+  {
+    file: 'tests/fixtures/crossing-moved-no-crossing.html',
+    why: 'moved, no crossing',
+    expect: 'fail',
+    detail: /moved but never entered another district/,
+  },
+  {
+    file: 'tests/fixtures/crossing-vanished-handle.html',
+    why: 'handle vanished',
+    expect: 'skip',
+    detail: /^debug handle disappeared mid-walk/,
+  },
 ];
 
 async function runCrossingFixtures(browser, origin) {

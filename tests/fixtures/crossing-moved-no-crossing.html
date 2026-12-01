@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Crossing gate fixture — moved but no crossing</title>
+  </head>
+  <body>
+    <!-- Harness fixture, not a build: this map's districts and spawn, and the player does
+         move when keys are pressed, but only once and nowhere near a district. Must FAIL as
+         "moved but never entered another district", never skip. -->
+    <div id="zone">CAVE CITY</div>
+    <script>
+      const DISTRICTS = [
+        { name: 'TORCHLIT PLAZA', cx: 40, cz: 33, rx: 12.5, rz: 9.5 },
+        { name: 'MAMMOTH MARKET', cx: 14, cz: 12, rx: 11, rz: 9.5 },
+        { name: 'CRYSTAL POND', cx: 64, cz: 16, rx: 12, rz: 10 },
+        { name: "CHIEF'S ROCK HALL", cx: 62, cz: 50, rx: 12, rz: 10 },
+      ];
+      const player = { x: 40 * 16 + 8, y: 36 * 16 + 8 };
+      let nudged = false;
+      // One nudge well over the stuck threshold, then nothing: the walk keeps pressing keys,
+      // sees no further movement, and gives up without ever changing the zone.
+      addEventListener('keydown', (e) => {
+        if (!e.key.startsWith('Arrow') || nudged) return;
+        nudged = true;
+        player.x += 20;
+        player.y += 20;
+      });
+      window.CaveCity2D = { player, stones: [], breakables: [] };
+    </script>
+  </body>
+</html>

@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Crossing gate fixture — debug handle vanishes mid-walk</title>
+  </head>
+  <body>
+    <!-- Harness fixture, not a build: this map's districts and spawn, with a debug handle
+         that exists until the first arrow key is pressed. The walk can start, then has
+         nothing left to steer by, so the gate must SKIP rather than blame the map. -->
+    <div id="zone">CAVE CITY</div>
+    <script>
+      const DISTRICTS = [
+        { name: 'TORCHLIT PLAZA', cx: 40, cz: 33, rx: 12.5, rz: 9.5 },
+        { name: 'MAMMOTH MARKET', cx: 14, cz: 12, rx: 11, rz: 9.5 },
+        { name: 'CRYSTAL POND', cx: 64, cz: 16, rx: 12, rz: 10 },
+        { name: "CHIEF'S ROCK HALL", cx: 62, cz: 50, rx: 12, rz: 10 },
+      ];
+      const player = { x: 40 * 16 + 8, y: 36 * 16 + 8 };
+      addEventListener('keydown', (e) => {
+        if (!e.key.startsWith('Arrow')) return;
+        player.x += 8;
+        player.y += 8;
+        delete window.CaveCity2D; // the next position read finds no handle at all
+      });
+      window.CaveCity2D = { player, stones: [], breakables: [] };
+    </script>
+  </body>
+</html>
