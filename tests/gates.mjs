@@ -38,6 +38,10 @@ const BUILDS = [
     fifthOffset: { x: 140, y: 0 },
     // The 2D build is fully self-contained: the prompt allows no CDN library at all.
     allowedExternal: [],
+    // Chief's Rock Hall centre in this build's player coordinates (62,50 tiles of 16px),
+    // and a legal approach point just outside its ellipse, reached before walking in.
+    districtTarget: { x: 62 * 16 + 8, y: 50 * 16 + 8 },
+    districtApproach: { x: 46 * 16 + 8, y: 40 * 16 + 8 },
   },
   {
     id: '3d',
@@ -49,6 +53,9 @@ const BUILDS = [
     fifthOffset: { x: 6, z: 0 },
     // The one external reference the prompt allows, pinned to a single exact version.
     allowedExternal: ['https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js'],
+    // Chief's Rock Hall centre in world units: wx(58), wz(45); approach just outside it.
+    districtTarget: { x: 45, y: 31 },
+    districtApproach: { x: 27.5, y: 19.75 },
   },
 ];
 
@@ -408,6 +415,68 @@ function watchPage(page, errors) {
   return page;
 }
 
+/** Reads the live player position and the zone name from the HUD. */
+const readPlayer = (page, id) =>
+  page.evaluate((id) => {
+    const g = id === '2d' ? window.CaveCity2D : window.CaveCity;
+    if (!g || !g.player) return null;
+    const p = g.player;
+    return {
+      x: p.x,
+      y: id === '2d' ? p.y : p.z,
+      zone: document.getElementById('zone').textContent.trim(),
+    };
+  }, id);
+
+/**
+ * Walks with real key presses toward a target district, steering from the live player
+ * position, and stops as soon as the HUD zone name changes. Returns { missing } when the
+ * build exposes no debug handle, or { reached } with the new zone (null if it never left).
+ */
+async function walkToDistrict(page, id, target, originZone, timeoutMs = 45000) {
+  const deadline = Date.now() + timeoutMs;
+  let pos = await readPlayer(page, id);
+  if (!pos) return { missing: true };
+  let stuck = 0;
+  let sidestep = false;
+
+  // Between districts the HUD falls back to CAVE CITY; only a real district name counts.
+  const crossed = (zone) => zone !== originZone && DISTRICT_NAMES.has(zone);
+
+  while (Date.now() < deadline) {
+    if (crossed(pos.zone)) return { reached: pos.zone };
+    const dx = target.x - pos.x;
+    const dy = target.y - pos.y;
+    const horizontal = dx > 0 ? 'ArrowRight' : dx < 0 ? 'ArrowLeft' : null;
+    const vertical = dy > 0 ? 'ArrowDown' : dy < 0 ? 'ArrowUp' : null;
+    let keys = [horizontal, vertical].filter(Boolean);
+    if (sidestep && keys.length > 1) keys = [keys[keys.length - 1]]; // slide on one axis
+    if (!keys.length) break;
+
+    // Longer holds keep the camera-relative direction stable between corrections.
+    await page.keyboard.down('ShiftLeft'); // sprint
+    for (const key of keys) await page.keyboard.down(key);
+    await page.waitForTimeout(600);
+    for (const key of keys) await page.keyboard.up(key);
+    await page.keyboard.up('ShiftLeft');
+
+    const next = await readPlayer(page, id);
+    if (!next) return { missing: true };
+    if (crossed(next.zone)) return { reached: next.zone };
+
+    if (Math.hypot(next.x - pos.x, next.y - pos.y) < 1.5) {
+      stuck += 1;
+      sidestep = stuck >= 2; // blocked straight ahead: try sliding along the other axis
+      if (stuck >= 4) return { reached: null };
+    } else {
+      stuck = 0;
+      sidestep = false;
+    }
+    pos = next;
+  }
+  return { reached: crossed(pos.zone) ? pos.zone : null };
+}
+
 async function openContext(browser, viewport) {
   const errors = [];
   const context = await browser.newContext({ viewport });
@@ -722,6 +791,7 @@ async function runSeenZoneHints(browser, origin, build) {
 /* --------------------- external assets and libraries --------------------- */
 
 const INLINE_SCHEME = /^(?:#|data:|blob:|about:|mailto:|tel:|javascript:)/i;
+const DISTRICT_NAMES = new Set(['TORCHLIT PLAZA', 'MAMMOTH MARKET', 'CRYSTAL POND', "CHIEF'S ROCK HALL"]);
 // Namespace URIs are identifiers, not fetches; inline SVG/XML markup is self-contained.
 const NAMESPACE_URLS = new Set([
   'http://www.w3.org/2000/svg',
@@ -839,23 +909,40 @@ async function runNoExternalRefs(browser, origin, build) {
     check(build.label, 'loads the pinned three.js CDN it declares', missing.length === 0, `missing: ${missing.join(', ') || 'none'}`);
   }
 
-  // Start a run and walk for a moment, so anything fetched during play is seen too.
+  // Play phase: start a run and walk into another district, so anything fetched while
+  // playing is caught. Only requests added after load count, so a load-time failure is
+  // reported once, by the load gate above.
+  const spawnZone = (await text(page, '#zone')).trim();
   await page.click('#newBtn');
   await waitTitleHidden(page);
-  await page.keyboard.down('ArrowRight');
-  await nextFrames(page, 40);
-  await page.keyboard.up('ArrowRight');
-  await nextFrames(page, 10);
-  const duringPlay = externalRefs();
-  const playViolations = disallowed(duringPlay);
+
+  // Walk in from just outside the target district, so the boundary crossing is real
+  // key-driven movement without a 50-unit trek across the whole map.
+  const start = await readPlayer(page, build.id);
+  if (!start) {
+    skip(build.label, 'walking crosses into another district', 'no debug handle exposed');
+  } else {
+    await teleportPlayer(page, build.id, build.districtApproach.x, build.districtApproach.y);
+    await nextFrames(page, 2);
+    const walk = await walkToDistrict(page, build.id, build.districtTarget, spawnZone, 15000);
+    check(
+      build.label,
+      'walking crosses into another district',
+      !!walk.reached,
+      `spawn=${spawnZone} approach=(${build.districtApproach.x},${build.districtApproach.y}) reached=${walk.reached ?? 'none'}`,
+    );
+  }
+  await nextFrames(page, 5);
+
+  const duringPlay = externalRefs().filter((url) => !onLoad.includes(url));
   check(
     build.label,
-    'starting a run fetches nothing external beyond the allowlist',
-    playViolations.length === 0,
-    `external: ${duringPlay.join(', ') || 'none'}`,
+    'starting a run adds no external requests beyond the allowlist',
+    disallowed(duringPlay).length === 0,
+    `added during play: ${duringPlay.join(', ') || 'none'}`,
   );
 
-  check(build.label, 'no console errors while loading external references', errors.length === 0, errors.slice(0, 3).join(' | '));
+  check(build.label, 'no console errors while loading and starting a run', errors.length === 0, errors.slice(0, 3).join(' | '));
 
   await context.close();
 }
