@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Crossing gate fixture — moved district</title>
+  </head>
+  <body>
+    <!-- Harness fixture, not a build: every district is this map's except CHIEF'S ROCK HALL,
+         which sits 5 tiles south, so the walk coordinates no longer apply. -->
+    <div id="zone">CAVE CITY</div>
+    <script>
+      const DISTRICTS = [
+        { name: 'TORCHLIT PLAZA', cx: 40, cz: 33, rx: 12.5, rz: 9.5 },
+        { name: 'MAMMOTH MARKET', cx: 14, cz: 12, rx: 11, rz: 9.5 },
+        { name: 'CRYSTAL POND', cx: 64, cz: 16, rx: 12, rz: 10 },
+        { name: "CHIEF'S ROCK HALL", cx: 62, cz: 55, rx: 12, rz: 10 },
+      ];
+      // No key handlers: the player stays put, so the walk gives up after four stuck ticks.
+      window.CaveCity2D = { player: { x: 40 * 16 + 8, y: 36 * 16 + 8 }, stones: [], breakables: [] };
+    </script>
+  </body>
+</html>

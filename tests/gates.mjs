@@ -550,6 +550,31 @@ async function walkToDistrict(page, id, target, originZone, timeoutMs = 45000) {
   return { reached: crossed(pos.zone) ? pos.zone : null, end: pos };
 }
 
+const CROSSING_GATE = 'walking crosses into another district';
+
+/**
+ * Decides the crossing gate from the walk result. Kept out of the browser work so the
+ * fixtures below can assert every branch, including the ones the two real builds never
+ * take. Skipping is reserved for a build whose geometry really differs: on this map an
+ * unwalkable approach is a collision (or zone-detection) regression, so it fails.
+ */
+function crossingOutcome({ walk, signature, spawnMatches, shifted, where }) {
+  if (walk.missing) return { kind: 'skip', detail: `debug handle disappeared mid-walk (${where})` };
+  if (walk.reached) return { kind: 'pass', detail: where };
+  if (!signature.same) return { kind: 'skip', detail: `map geometry differs — ${signature.why} (${where})` };
+  if (!spawnMatches) {
+    return { kind: 'skip', detail: `spawn is not this map's, so the walk coordinates do not apply (${where})` };
+  }
+  const blocked =
+    shifted < 1.5
+      ? `barely moved from the approach point (${shifted.toFixed(2)} tiles)`
+      : 'moved but never entered another district';
+  return {
+    kind: 'fail',
+    detail: `districts and spawn match this map, so a walk that ${blocked} is a collision or zone-detection regression (${where})`,
+  };
+}
+
 async function openContext(browser, viewport) {
   const errors = [];
   const context = await browser.newContext({ viewport });
@@ -1005,21 +1030,12 @@ async function runNoExternalRefs(browser, origin, build) {
     await nextFrames(page, 2);
     const walk = await walkToDistrict(page, build.id, build.districtTarget, spawnZone, 15000);
     const shifted = walk.end ? Math.hypot(walk.end.x - approach.x, walk.end.y - approach.y) : 0;
-    const where = `spawn=${spawnZone} at=(${start.x},${start.y}) map=${signature.same ? 'this map' : 'differs'} reached=${walk.reached ?? 'none'}`;
+    const where = `spawn=${spawnZone} at=(${start.x},${start.y}) map=${signature.same ? 'this map' : 'differs'} reached=${walk.reached ?? 'none'} shifted=${shifted.toFixed(2)}`;
 
-    if (walk.missing) {
-      skip(build.label, 'walking crosses into another district', `debug handle disappeared mid-walk (${where})`);
-    } else if (walk.reached) {
-      check(build.label, 'walking crosses into another district', true, where);
-    } else if (!signature.same) {
-      skip(build.label, 'walking crosses into another district', `map geometry differs — ${signature.why} (${where})`);
-    } else if (!spawnMatches) {
-      skip(build.label, 'walking crosses into another district', `spawn moved to (${start.x},${start.y}), so this is not the expected map (${where})`);
-    } else if (shifted < 1.5) {
-      skip(build.label, 'walking crosses into another district', `approach point is not walkable in this layout (${where})`);
-    } else {
-      check(build.label, 'walking crosses into another district', false, `districts and spawn match this map, so the missing zone change is a regression (${where})`);
-    }
+    const outcome = crossingOutcome({ walk, signature, spawnMatches, shifted, where });
+    if (outcome.kind === 'pass') check(build.label, CROSSING_GATE, true, outcome.detail);
+    else if (outcome.kind === 'skip') skip(build.label, CROSSING_GATE, outcome.detail);
+    else check(build.label, CROSSING_GATE, false, outcome.detail);
   }
   await nextFrames(page, 5);
 
@@ -1121,6 +1137,70 @@ async function runNewGameScope(browser, origin) {
   await context.close();
 }
 
+/* ------------- crossing gate fixtures: the branches the builds never take ------------- */
+
+/**
+ * Tiny stand-ins, not builds: a district table and a player the harness can teleport and
+ * walk. They exist so the skip branches (moved geometry, moved spawn) and the new fail
+ * branch stay exercised in CI, instead of only being reachable by editing a real build.
+ */
+const FIXTURES = [
+  {
+    file: 'tests/fixtures/crossing-moved-district.html',
+    why: 'moved district',
+    expect: 'skip',
+    detail: /^map geometry differs — CHIEF'S ROCK HALL sits at \(62,55\) r=\(12,10\)/,
+  },
+  {
+    file: 'tests/fixtures/crossing-moved-spawn.html',
+    why: 'moved spawn',
+    expect: 'skip',
+    detail: /^spawn is not this map's, so the walk coordinates do not apply/,
+  },
+  {
+    file: 'tests/fixtures/crossing-blocked-approach.html',
+    why: 'blocked approach',
+    expect: 'fail',
+    detail: /barely moved from the approach point \(0\.00 tiles\).*regression/,
+  },
+];
+
+async function runCrossingFixtures(browser, origin) {
+  console.log('\nCrossing gate fixtures');
+  const build = BUILDS[0]; // the fixtures reuse the 2D map's spawn and walk coordinates
+  for (const fixture of FIXTURES) {
+    const name = fixture.file.split('/').pop();
+    const source = await readFile(join(ROOT, fixture.file), 'utf8');
+    const { context, page, errors } = await openContext(browser, { width: 1440, height: 900 });
+    await page.goto(`${origin}/${fixture.file}`, { waitUntil: 'load' });
+    await nextFrames(page, 2);
+
+    // Mirrors the real gate, so the fixtures test the same path the builds go through.
+    const start = await readPlayer(page, '2d');
+    const spawnZone = (await text(page, '#zone')).trim();
+    const signature = mapSignature(source, build);
+    const at = { x: build.spawn.x, y: build.spawn.y };
+    const spawnMatches = !!start && Math.hypot(start.x - at.x, start.y - at.y) < 1;
+    const approach = build.districtApproach;
+
+    if (start) await teleportPlayer(page, '2d', approach.x, approach.y);
+    await nextFrames(page, 2);
+    const walk = start ? await walkToDistrict(page, '2d', build.districtTarget, spawnZone, 15000) : { missing: true };
+    const shifted = walk.end ? Math.hypot(walk.end.x - approach.x, walk.end.y - approach.y) : 0;
+    const where = `spawn=${spawnZone} at=(${start?.x},${start?.y}) map=${signature.same ? 'this map' : 'differs'} reached=${walk.reached ?? 'none'} shifted=${shifted.toFixed(2)}`;
+
+    const outcome = crossingOutcome({ walk, signature, spawnMatches, shifted, where });
+    check(
+      'fixtures',
+      `${name} (${fixture.why}) reports ${fixture.expect.toUpperCase()}`,
+      outcome.kind === fixture.expect && fixture.detail.test(outcome.detail),
+      `${outcome.kind}: ${outcome.detail}`,
+    );
+    check('fixtures', `${name} has no console errors`, errors.length === 0, errors.slice(0, 3).join(' | '));
+    await context.close();
+  }
+}
+
 /* ----------------------------------- main ---------------------------------- */
 
 const { server, origin } = await startServer();
@@ -1140,6 +1220,7 @@ try {
     await runSeenZoneHints(browser, origin, build);
     await runNoExternalRefs(browser, origin, build);
   }
+  await runCrossingFixtures(browser, origin);
   await runNewGameScope(browser, origin);
 } finally {
   await browser.close();
