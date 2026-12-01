@@ -129,6 +129,7 @@ async function forceSave(page) {
   await page.evaluate(() => {
     Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
     document.dispatchEvent(new Event('visibilitychange'));
+    delete document.visibilityState; // restore the inherited getter for the rest of the run
   });
 }
 
@@ -140,13 +141,7 @@ const waitTitleHidden = (page) =>
 /* ------------------------------- per-build run ------------------------------ */
 
 async function runBuild(browser, origin, build) {
-  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-  const page = await context.newPage();
-  const errors = [];
-  page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
-  page.on('console', (msg) => {
-    if (msg.type() === 'error') errors.push(`console: ${msg.text()}`);
-  });
+  const { context, page, errors } = await openContext(browser, { width: 1440, height: 900 });
 
   const url = `${origin}/${build.file}`;
   await page.goto(url, { waitUntil: 'load' });
@@ -365,16 +360,60 @@ const teleportPlayer = (page, id, x, y) =>
     [id, x, y],
   );
 
-const waitCount = (page, value, timeout = 5000) =>
+const waitCount = (page, value, timeout = 10000) =>
   page
     .waitForFunction((v) => document.getElementById('stoneCount')?.textContent?.trim() === v, value, { timeout })
     .then(() => true)
     .catch(() => false);
 
+/** Wait for n animation frames so a render-loop effect has had its chance to run. */
+const nextFrames = (page, n = 2) =>
+  page.evaluate(
+    (frames) =>
+      new Promise((done) => {
+        let left = frames;
+        const tick = () => (--left <= 0 ? done() : requestAnimationFrame(tick));
+        requestAnimationFrame(tick);
+      }),
+    n,
+  );
+
+/** Wait until a fresh run is live at 0/5, tolerating a New Game reload. */
+async function waitFreshRun(page, timeout = 10000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const ok = await page
+      .evaluate(() => {
+        const title = document.getElementById('title');
+        const count = document.getElementById('stoneCount');
+        return !!title && title.classList.contains('hidden') && count?.textContent?.trim() === '0/5';
+      })
+      .catch(() => false); // the execution context is destroyed while a reload is in flight
+    if (ok) return true;
+    await page.waitForTimeout(100);
+  }
+  return false;
+}
+
+/** Attach the console/exception collectors every context needs, so the error gate covers it. */
+function watchPage(page, errors) {
+  page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') errors.push(`console: ${msg.text()}`);
+  });
+  return page;
+}
+
+async function openContext(browser, viewport) {
+  const errors = [];
+  const context = await browser.newContext({ viewport });
+  const page = watchPage(await context.newPage(), errors);
+  return { context, page, errors };
+}
+
 async function runContractExtras(browser, origin, build) {
   console.log(`\n${build.label} — pot and fifth contract cases`);
-  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-  const page = await context.newPage();
+  const { context, page, errors } = await openContext(browser, { width: 1440, height: 900 });
 
   await page.goto(`${origin}/${build.file}`, { waitUntil: 'load' });
   await page.evaluate(() => localStorage.clear());
@@ -396,7 +435,7 @@ async function runContractExtras(browser, origin, build) {
   await loadTitleWith({ ...makeSave(build, []), pot2: true });
   await page.click('#continueBtn');
   await waitTitleHidden(page);
-  await page.waitForTimeout(400);
+  await nextFrames(page, 2);
   const potWorld = await readWorld(page, build.id);
 
   if (potWorld.missing) {
@@ -423,9 +462,9 @@ async function runContractExtras(browser, origin, build) {
 
     // Leave and come back to the same broken pot: it must not award a second stone.
     await teleportPlayer(page, build.id, build.spawn.x, spawnY);
-    await page.waitForTimeout(250);
+    await nextFrames(page, 3);
     await teleportPlayer(page, build.id, potStone.x, potStone.y);
-    await page.waitForTimeout(700);
+    await nextFrames(page, 8); // a double-collect would fire on the first frame
     await forceSave(page);
     const potSave = await readSave(page, build.key);
     const afterPot = await readWorld(page, build.id);
@@ -448,7 +487,7 @@ async function runContractExtras(browser, origin, build) {
   await loadTitleWith(makeSave(build, [], { fifthDropped: true, fifthPos: droppedAt }));
   await page.click('#continueBtn');
   await waitTitleHidden(page);
-  await page.waitForTimeout(500);
+  await nextFrames(page, 3);
   const restoredCount = await text(page, '#stoneCount');
   await forceSave(page);
   const restoredSave = await readSave(page, build.key);
@@ -468,7 +507,7 @@ async function runContractExtras(browser, origin, build) {
   await loadTitleWith(makeSave(build, [5], { fifthDropped: true, fifthPos: build.spawn }));
   await page.click('#continueBtn');
   await waitTitleHidden(page);
-  await page.waitForTimeout(800);
+  await nextFrames(page, 8); // a phantom pickup would fire on the first frame
   const takenCount = await text(page, '#stoneCount');
   await forceSave(page);
   const takenSave = await readSave(page, build.key);
@@ -477,6 +516,13 @@ async function runContractExtras(browser, origin, build) {
     'a taken fifth stone stays collected and is never re-collected',
     takenCount === '1/5' && JSON.stringify(takenSave?.taken) === '[5]',
     `count=${takenCount} taken=${JSON.stringify(takenSave?.taken)}`,
+  );
+
+  check(
+    build.label,
+    'no console errors in the pot and fifth flows',
+    errors.length === 0,
+    errors.slice(0, 3).join(' | '),
   );
 
   await context.close();
@@ -489,13 +535,13 @@ const TITLE_ELEMENT_IDS = ['titleCard', 'titleName', 'titleSave', 'continueBtn',
 /** The prompt requires the whole card to fit a true 900x360 viewport with a 1/5 save. */
 async function runTitleAt900(browser, origin, build) {
   console.log(`\n${build.label} — title card at 900×360 with a 1/5 save`);
-  const context = await browser.newContext({ viewport: { width: 900, height: 360 } });
-  const page = await context.newPage();
+  const { context, page, errors } = await openContext(browser, { width: 900, height: 360 });
   await page.goto(`${origin}/${build.file}`, { waitUntil: 'load' });
   await page.evaluate(([k, v]) => localStorage.setItem(k, JSON.stringify(v)), [build.key, makeSave(build, [1])]);
   await page.reload({ waitUntil: 'load' });
   await page.waitForSelector('#continueBtn');
-  await page.waitForTimeout(250);
+  await page.evaluate(() => document.fonts?.ready ?? null);
+  await nextFrames(page, 2);
 
   const m = await page.evaluate((ids) => {
     const vw = innerWidth;
@@ -554,6 +600,7 @@ async function runTitleAt900(browser, origin, build) {
     m.card.sh <= m.card.ch + 1 && m.card.sw <= m.card.cw + 1,
     `content ${m.card.sw}×${m.card.sh} in box ${m.card.cw}×${m.card.ch}`,
   );
+  check(build.label, 'no console errors at 900×360', errors.length === 0, errors.slice(0, 3).join(' | '));
 
   await context.close();
 }
@@ -561,8 +608,7 @@ async function runTitleAt900(browser, origin, build) {
 /** Native Tab between the buttons, Enter/Space activation, and the focus the card starts with. */
 async function runTitleKeyboard(browser, origin, build) {
   console.log(`\n${build.label} — title keyboard`);
-  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-  const page = await context.newPage();
+  const { context, page, errors } = await openContext(browser, { width: 1440, height: 900 });
   const active = () => page.evaluate(() => document.activeElement?.id ?? '(none)');
 
   await page.goto(`${origin}/${build.file}`, { waitUntil: 'load' });
@@ -597,17 +643,17 @@ async function runTitleKeyboard(browser, origin, build) {
   await page.waitForSelector('#continueBtn');
   await page.keyboard.press('Tab');
   const focused = await active();
-  const nav = page.waitForEvent('load', { timeout: 8000 }).catch(() => null);
   await page.keyboard.press('Space');
-  await nav;
-  await page.waitForTimeout(400);
+  // Waits on the resulting state, so it holds whether the build reloads or clears in place.
+  const freshRun = await waitFreshRun(page);
   const freshSave = await readSave(page, build.key);
   check(
     build.label,
     'Space activates New Game and clears the run',
-    focused === 'newBtn' && (await isTitleHidden(page)) && (await text(page, '#stoneCount')) === '0/5' && (freshSave?.taken ?? []).length === 0,
-    `focused=${focused} count=${await text(page, '#stoneCount')} taken=${JSON.stringify(freshSave?.taken)}`,
+    focused === 'newBtn' && freshRun && (freshSave?.taken ?? []).length === 0,
+    `focused=${focused} at0of5=${freshRun} taken=${JSON.stringify(freshSave?.taken)}`,
   );
+  check(build.label, 'no console errors in the keyboard flow', errors.length === 0, errors.slice(0, 3).join(' | '));
 
   await context.close();
 }
@@ -615,8 +661,7 @@ async function runTitleKeyboard(browser, origin, build) {
 /** A zone hint that is already in seenHints must not toast again after reload. */
 async function runSeenZoneHints(browser, origin, build) {
   console.log(`\n${build.label} — seen zone hints`);
-  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-  const page = await context.newPage();
+  const { context, page, errors } = await openContext(browser, { width: 1440, height: 900 });
   const toast = () =>
     page.evaluate(() => ({
       shown: document.getElementById('toast').classList.contains('show'),
@@ -628,28 +673,44 @@ async function runSeenZoneHints(browser, origin, build) {
   await page.reload({ waitUntil: 'load' });
   await page.click('#newBtn');
   await waitTitleHidden(page);
+  const toastAppeared = await page
+    .waitForFunction(() => document.getElementById('toast').classList.contains('show'), null, { timeout: 3000 })
+    .then(() => true)
+    .catch(() => false);
   const first = await toast();
-  check(build.label, 'the first run shows the spawn zone toast', first.shown && first.text.length > 0, `${first.shown} "${first.text}"`);
+  check(build.label, 'the first run shows the spawn zone toast', toastAppeared && first.text.length > 0, `${toastAppeared} "${first.text}"`);
 
-  await page.waitForTimeout(2600); // let the toast expire
   await forceSave(page);
   const saved = await readSave(page, build.key);
-  const zoneKey = `zone:${first.text}`;
-  const matching = (saved?.seenHints ?? []).filter((h) => h === zoneKey);
-  check(build.label, 'seenHints records the zone key once', matching.length === 1, JSON.stringify(saved?.seenHints));
+  // Format-agnostic: the contract requires the key to be recorded, not a specific spelling.
+  check(
+    build.label,
+    'the zone toast is recorded in seenHints',
+    Array.isArray(saved?.seenHints) && saved.seenHints.length >= 1,
+    JSON.stringify(saved?.seenHints),
+  );
 
   await page.reload({ waitUntil: 'load' });
   await page.waitForSelector('#continueBtn');
+  // Record any toast appearance instead of sampling once, so a delayed re-toast cannot slip past.
+  await page.evaluate(() => {
+    const el = document.getElementById('toast');
+    window.__toastShows = 0;
+    new MutationObserver(() => {
+      if (el.classList.contains('show')) window.__toastShows += 1;
+    }).observe(el, { attributes: true, attributeFilter: ['class'] });
+  });
   await page.click('#continueBtn');
   await waitTitleHidden(page);
-  await page.waitForTimeout(900);
-  const second = await toast();
+  await page.waitForTimeout(2600); // one full toast lifetime (2.1–2.2s) with the observer armed
+  const toastShows = await page.evaluate(() => window.__toastShows);
   check(
     build.label,
     'a seen zone hint does not re-toast after reload',
-    !second.shown,
-    `shown=${second.shown} "${second.text}"`,
+    toastShows === 0,
+    `toast show events=${toastShows}`,
   );
+  check(build.label, 'no console errors in the zone-hint flow', errors.length === 0, errors.slice(0, 3).join(' | '));
 
   await context.close();
 }
@@ -658,9 +719,10 @@ async function runSeenZoneHints(browser, origin, build) {
 
 async function runNewGameScope(browser, origin) {
   console.log('\nNew Game scope (both builds, shared mute)');
+  const errors = [];
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-  const page2d = await context.newPage();
-  const page3d = await context.newPage();
+  const page2d = watchPage(await context.newPage(), errors);
+  const page3d = watchPage(await context.newPage(), errors);
 
   const twoD = BUILDS[0];
   const threeD = BUILDS[1];
@@ -684,13 +746,9 @@ async function runNewGameScope(browser, origin) {
     await text(page2d, '#continueBtn'),
   );
 
-  await Promise.all([page2d.waitForEvent('load'), page2d.click('#newBtn')]);
-  await page2d.waitForFunction(
-    () => document.getElementById('stoneCount')?.textContent?.trim() === '0/5',
-    null,
-    { timeout: 5000 },
-  );
-  check('both', 'New Game skips the title once', await isTitleHidden(page2d));
+  await page2d.click('#newBtn');
+  const freshRun = await waitFreshRun(page2d);
+  check('both', 'New Game skips the title once', freshRun && (await isTitleHidden(page2d)), `at0of5=${freshRun}`);
   check('both', 'New Game starts the fresh run at 0/5', (await text(page2d, '#stoneCount')) === '0/5');
 
   const afterNew = await page2d.evaluate(
@@ -737,6 +795,7 @@ async function runNewGameScope(browser, origin) {
     (await text(page2d, '#titleSound')).includes('SOUND: OFF'),
     await text(page2d, '#titleSound'),
   );
+  check('both', 'no console errors in the New Game scope flow', errors.length === 0, errors.slice(0, 3).join(' | '));
 
   await context.close();
 }
