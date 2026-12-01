@@ -36,6 +36,8 @@ const BUILDS = [
     spawn: { x: 40 * 16 + 8, y: 36 * 16 + 8 },
     fifth: ['x', 'y'],
     fifthOffset: { x: 140, y: 0 },
+    // The 2D build is fully self-contained: the prompt allows no CDN library at all.
+    allowedExternal: [],
   },
   {
     id: '3d',
@@ -45,6 +47,8 @@ const BUILDS = [
     spawn: { x: 1, z: 9 }, // wx(36), wz(34) with CELL 2, GW 72, GH 60
     fifth: ['x', 'z'],
     fifthOffset: { x: 6, z: 0 },
+    // The one external reference the prompt allows, pinned to a single exact version.
+    allowedExternal: ['https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js'],
   },
 ];
 
@@ -715,6 +719,130 @@ async function runSeenZoneHints(browser, origin, build) {
   await context.close();
 }
 
+/* --------------------- external assets and libraries --------------------- */
+
+const INLINE_SCHEME = /^(?:#|data:|blob:|about:|mailto:|tel:|javascript:)/i;
+// Namespace URIs are identifiers, not fetches; inline SVG/XML markup is self-contained.
+const NAMESPACE_URLS = new Set([
+  'http://www.w3.org/2000/svg',
+  'https://www.w3.org/2000/svg',
+  'http://www.w3.org/1999/xlink',
+  'http://www.w3.org/1999/xhtml',
+  'http://www.w3.org/XML/1998/namespace',
+]);
+
+/**
+ * Collects every URL-ish reference in the file: attribute values, CSS url()/@import,
+ * absolute http(s) URLs and protocol-relative URLs that follow a quote or paren.
+ * Bare `//` comment text is deliberately not matched.
+ */
+function scanExternalRefs(source) {
+  const found = new Map(); // url -> how it was referenced
+  const patterns = [
+    [/\b(?:src|href|poster|srcset|data)\s*=\s*["']([^"']+)["']/gi, 'attribute', false],
+    [/url\(\s*['"]?([^'")]+)['"]?\s*\)/gi, 'css url()', false],
+    [/@import\s+(?:url\(\s*)?['"]?([^'")\s;]+)/gi, '@import', false],
+    [/\bhttps?:\/\/[^\s"'`)<>,;\\]+/gi, 'inline URL', true],
+    [/["'`(]\s*\/\/[a-z0-9][a-z0-9.-]*\.[a-z]{2,}[^\s"'`)<>,;\\]*/gi, 'protocol-relative URL', true],
+  ];
+  for (const [re, kind, whole] of patterns) {
+    for (const match of source.matchAll(re)) {
+      const raw = (whole ? match[0] : match[1] ?? '')
+        .replace(/^["'`(]\s*/, '')
+        .trim()
+        .replace(/[.,;:]+$/, '');
+      if (!raw) continue;
+      if (!found.has(raw)) found.set(raw, kind);
+    }
+  }
+  return found;
+}
+
+const isAllowedRef = (url, build) =>
+  url === '' ||
+  url === '?' ||
+  INLINE_SCHEME.test(url) ||
+  NAMESPACE_URLS.has(url) ||
+  build.allowedExternal.includes(url);
+
+/**
+ * Proves the scanner itself is not vacuous before trusting a clean result on the builds:
+ * forbidden references must be caught and the pinned Three.js tag must be allowed.
+ */
+function runScannerSelfCheck() {
+  console.log('\nScanner self-check');
+  const fixture = [
+    '<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Press+Start+2P">',
+    '<style>@import url("https://fonts.googleapis.com/css?family=Roboto");',
+    'body { background: url(//cdn.example.com/tile.png); }</style>',
+    '<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"></script>',
+    '<img src="data:image/png;base64,AAAA">',
+  ].join('\n');
+  const allowedBuild = { allowedExternal: BUILDS[1].allowedExternal };
+  const refs = [...scanExternalRefs(fixture).keys()];
+  const flagged = refs.filter((url) => !isAllowedRef(url, allowedBuild));
+  const expected = [
+    'https://fonts.googleapis.com/css2?family=Press+Start+2P',
+    'https://fonts.googleapis.com/css?family=Roboto',
+    '//cdn.example.com/tile.png',
+  ];
+  check(
+    'scanner',
+    'flags a forbidden stylesheet, @import and protocol-relative image',
+    expected.every((url) => flagged.includes(url)),
+    `flagged: ${flagged.join(', ') || 'none'}`,
+  );
+  check(
+    'scanner',
+    'allows the pinned three.js tag and inline data: URIs',
+    !flagged.some((url) => url.includes('three@0.147.0')) && !flagged.some((url) => url.startsWith('data:')),
+    `${refs.length} refs seen`,
+  );
+}
+
+/** Fails when a build depends on anything the prompt forbids: CDN libraries, fonts, images, audio. */
+async function runNoExternalRefs(browser, origin, build) {
+  console.log(`\n${build.label} — external assets`);
+  const { context, page, errors } = await openContext(browser, { width: 1440, height: 900 });
+
+  // Static: catches references in code paths a test run never reaches.
+  const source = await readFile(join(ROOT, build.file), 'utf8');
+  const refs = scanExternalRefs(source);
+  const violations = [...refs.entries()].filter(([url]) => !isAllowedRef(url, build));
+  check(
+    build.label,
+    'the source references nothing external beyond the allowlist',
+    violations.length === 0,
+    `${refs.size} refs, ${violations.length} disallowed${violations.length ? `: ${violations.map(([url, kind]) => `${kind}: ${url}`).join(' | ')}` : ''}`,
+  );
+
+  // Runtime: catches whatever the page actually fetches on load.
+  const requested = new Set();
+  page.on('request', (req) => requested.add(req.url()));
+  await page.goto(`${origin}/${build.file}`, { waitUntil: 'load' });
+  await nextFrames(page, 3);
+  const external = [...requested]
+    .filter((url) => !url.startsWith(origin) && !INLINE_SCHEME.test(url))
+    .sort();
+  const unexpected = external.filter((url) => !build.allowedExternal.includes(url));
+  check(
+    build.label,
+    'loading the build fetches nothing external beyond the allowlist',
+    unexpected.length === 0,
+    `external: ${external.join(', ') || 'none'}`,
+  );
+
+  if (build.allowedExternal.length) {
+    // Keeps the allowlist honest: the 3D build must really load its pinned Three.js.
+    const missing = build.allowedExternal.filter((url) => !external.includes(url));
+    check(build.label, 'loads the pinned three.js CDN it declares', missing.length === 0, `missing: ${missing.join(', ') || 'none'}`);
+  }
+
+  check(build.label, 'no console errors while loading external references', errors.length === 0, errors.slice(0, 3).join(' | '));
+
+  await context.close();
+}
+
 /* --------------------------- cross-build New Game --------------------------- */
 
 async function runNewGameScope(browser, origin) {
@@ -812,6 +940,8 @@ try {
   for (const build of BUILDS) await runTitleAt900(browser, origin, build);
   for (const build of BUILDS) await runTitleKeyboard(browser, origin, build);
   for (const build of BUILDS) await runSeenZoneHints(browser, origin, build);
+  runScannerSelfCheck();
+  for (const build of BUILDS) await runNoExternalRefs(browser, origin, build);
   await runNewGameScope(browser, origin);
 } finally {
   await browser.close();
