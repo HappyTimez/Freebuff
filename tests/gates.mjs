@@ -5,8 +5,9 @@
  * gates from cave-city-prompt-v2.txt through the stable element IDs the prompt requires
  * (#title, #titleCard, #continueBtn, #newBtn, #titleSave, #titleWarn, #titleSound, #stoneCount).
  *
- * Run: npm run test:gates
- * Exit code 0 = every gate passed, 1 = at least one failed.
+ * Run: npm run test:gates            (a skip fails the run: it is a gate that did not run)
+ *      npm run test:gates -- --allow-skips   (only for a build documented to expose no handle)
+ * Exit code 0 = every gate passed, 1 = at least one failed or skipped.
  */
 import { chromium } from 'playwright';
 import { createServer } from 'node:http';
@@ -29,6 +30,8 @@ const BUILDS = [
   {
     id: '2d',
     label: '2D build',
+    // The title subtitle names the view; a 3D build left with the 2D line is a copy-paste bug.
+    tier: '2D',
     file: 'cave-city-2d.html',
     key: 'caveCity.2d.save.v1',
     // Where the game spawns the player; used to place the rival's dropped fifth stone
@@ -55,6 +58,7 @@ const BUILDS = [
   {
     id: '3d',
     label: '3D build',
+    tier: '3D',
     file: 'index.html',
     key: 'caveCity.3d.save.v1',
     spawn: { x: 1, z: 9 }, // wx(36), wz(34) with CELL 2, GW 72, GH 60
@@ -200,6 +204,28 @@ async function runBuild(browser, origin, build) {
     'no save key is written before a run starts',
     (await readSave(page, build.key)) === null,
   );
+  const eyebrow = await text(page, '#titleCard .eyebrow');
+  const heading = await text(page, '#titleName');
+  check(
+    build.label,
+    'the title shows the A CAVE CITY TALE eyebrow and CAVE CITY heading',
+    eyebrow === 'A CAVE CITY TALE' && heading === 'CAVE CITY',
+    `${eyebrow} / ${heading}`,
+  );
+  const subtitle = await text(page, '#titleCard .sub');
+  check(
+    build.label,
+    `the title subtitle reads ${build.tier} · TORCHLIT PLAZA with the quest line`,
+    subtitle.startsWith(`${build.tier} · TORCHLIT PLAZA`) && subtitle.includes('Find the five fire-stones'),
+    subtitle,
+  );
+  check(build.label, 'the save-clear warning is hidden with no save', !(await page.isVisible('#titleWarn')));
+  check(
+    build.label,
+    'New Game is primary and focused with no save',
+    (await page.evaluate(() => document.activeElement?.id ?? '(none)')) === 'newBtn',
+    await page.evaluate(() => document.activeElement?.id ?? '(none)'),
+  );
 
   /* G2: New Game with no save starts immediately at 0/5 */
   await page.click('#newBtn');
@@ -256,6 +282,12 @@ async function runBuild(browser, origin, build) {
     (await text(page, '#continueBtn')).includes('CONTINUE — 1 / 5'),
     await text(page, '#continueBtn'),
   );
+  check(
+    build.label,
+    'the save-clear warning appears with an existing save',
+    (await page.isVisible('#titleWarn')) && (await text(page, '#titleWarn')) === 'New Game clears your saved fire-stones.',
+    await text(page, '#titleWarn'),
+  );
   await page.click('#continueBtn');
   await waitTitleHidden(page);
   check(build.label, 'Continue restores 1/5', (await text(page, '#stoneCount')) === '1/5');
@@ -266,6 +298,38 @@ async function runBuild(browser, origin, build) {
     'save keeps taken: [1] with no duplicates',
     JSON.stringify(oneSave?.taken) === '[1]',
     JSON.stringify(oneSave?.taken),
+  );
+
+  /* G5b: a won:true save at 4/5 must never be advertised as COMPLETE */
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForSelector('#continueBtn');
+  await page.evaluate(
+    ([key, save]) => localStorage.setItem(key, JSON.stringify(save)),
+    [build.key, makeSave(build, [1, 2, 3, 4], { won: true })],
+  );
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForSelector('#continueBtn');
+  const fourLabel = await text(page, '#continueBtn');
+  const fourSummary = await text(page, '#titleSave');
+  check(
+    build.label,
+    'a won:true 4/5 save never reads COMPLETE',
+    fourLabel.includes('CONTINUE — 4 / 5') && !fourLabel.includes('COMPLETE'),
+    fourLabel,
+  );
+  check(
+    build.label,
+    'the won:true 4/5 title summary still reads 4 / 5',
+    fourSummary.includes('4 / 5') && !fourSummary.includes('hearth is lit'),
+    fourSummary,
+  );
+  await page.click('#continueBtn');
+  await waitTitleHidden(page);
+  check(
+    build.label,
+    'Continue restores the won:true 4/5 run at 4/5',
+    (await text(page, '#stoneCount')) === '4/5',
+    await text(page, '#stoneCount'),
   );
 
   /* G6: 0/5 -> 5/5 through the real pickup loop, banner, and win save */
@@ -1118,6 +1182,23 @@ async function runNewGameScope(browser, origin) {
     String(afterNew.settings),
   );
 
+  // The other build's own title, loaded fresh: proves the shared setting and the untouched
+  // save through its UI, not just through the raw localStorage values above.
+  await page3d.goto(`${origin}/${threeD.file}`, { waitUntil: 'load' });
+  await page3d.waitForSelector('#continueBtn');
+  check(
+    'both',
+    'the 3D title reads SOUND: OFF from the shared setting',
+    (await text(page3d, '#titleSound')).includes('SOUND: OFF'),
+    await text(page3d, '#titleSound'),
+  );
+  check(
+    'both',
+    'the 3D save still reads CONTINUE — 1 / 5 after a 2D New Game',
+    (await text(page3d, '#continueBtn')).includes('CONTINUE — 1 / 5'),
+    await text(page3d, '#continueBtn'),
+  );
+
   await page2d.reload({ waitUntil: 'load' });
   await page2d.waitForSelector('#continueBtn');
   check(
@@ -1133,6 +1214,46 @@ async function runNewGameScope(browser, origin) {
     await text(page2d, '#titleSound'),
   );
   check('both', 'no console errors in the New Game scope flow', errors.length === 0, errors.slice(0, 3).join(' | '));
+
+  await context.close();
+}
+
+/* ------------------- New Game's one-time title skip key ------------------- */
+
+/**
+ * New Game writes `sessionStorage['caveCity.skipTitle'] = '1'` and reloads; boot must read it,
+ * remove it, skip the title once, and let the title return on the next normal load.
+ */
+async function runSkipTitle(browser, origin, build) {
+  console.log(`[${tag(build.label)}] — New Game one-time title skip`);
+  const { context, page, errors } = await openContext(browser, { width: 1440, height: 900 });
+  const skipKey = () => page.evaluate(() => sessionStorage.getItem('caveCity.skipTitle'));
+
+  await page.goto(`${origin}/${build.file}`, { waitUntil: 'load' });
+  await page.evaluate(() => {
+    localStorage.clear();
+    sessionStorage.clear();
+  });
+  await page.evaluate(([k, v]) => localStorage.setItem(k, JSON.stringify(v)), [build.key, makeSave(build, [1])]);
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForSelector('#continueBtn');
+  const clean = await skipKey();
+  check(build.label, 'a normal load leaves no one-time title skip behind', clean === null, String(clean));
+
+  await page.click('#newBtn');
+  const fresh = await waitFreshRun(page);
+  check(build.label, 'New Game skips the title on its immediate reload', fresh && (await isTitleHidden(page)), `at0of5=${fresh}`);
+  const consumed = await skipKey();
+  check(build.label, 'the one-time title skip is consumed after boot', consumed === null, String(consumed));
+
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForSelector('#continueBtn');
+  check(
+    build.label,
+    'the title returns on the next normal load after New Game',
+    await page.isVisible('#titleCard'),
+  );
+  check(build.label, 'no console errors in the one-time skip flow', errors.length === 0, errors.slice(0, 3).join(' | '));
 
   await context.close();
 }
@@ -1226,6 +1347,7 @@ try {
   // measurably shorten the harness step (296-382s parallel vs 311s sequential).
   for (const build of BUILDS) {
     await runBuild(browser, origin, build);
+    await runSkipTitle(browser, origin, build);
     await runContractExtras(browser, origin, build);
     await runTitleAt900(browser, origin, build);
     await runTitleKeyboard(browser, origin, build);
@@ -1241,15 +1363,24 @@ try {
 
 const total = results.length;
 const passed = results.filter((r) => r.pass === true).length;
-const skipped = results.filter((r) => r.pass === null).length;
-failed = results.filter((r) => r.pass === false).length;
+const skipped = results.filter((r) => r.pass === null);
+// A skip is a gate that did not run, so on these builds it is a coverage loss, not a pass.
+// --allow-skips exists only for a build documented to expose no debug handle.
+const ALLOW_SKIPS = process.argv.includes('--allow-skips');
+failed = results.filter((r) => r.pass === false).length + (ALLOW_SKIPS ? 0 : skipped.length);
 console.log(
-  `\n${passed}/${total} gates passed${skipped ? `, ${skipped} skipped` : ''}${failed ? ` — ${failed} failed` : ''}`,
+  `\n${passed}/${total} gates passed${skipped.length ? `, ${skipped.length} skipped${ALLOW_SKIPS ? '' : ' (an unexpected skip fails)'}` : ''}${failed ? ` — ${failed} failed` : ''}`,
 );
 if (failed) {
   console.log('\nFailures:');
   for (const r of results.filter((x) => x.pass === false)) {
     console.log(`  - ${r.build}: ${r.gate}${r.detail ? ` (${r.detail})` : ''}`);
+  }
+  if (!ALLOW_SKIPS) {
+    console.log('\nUnexpected skips (pass --allow-skips to permit them):');
+    for (const r of skipped) {
+      console.log(`  - ${r.build}: ${r.gate}${r.detail ? ` (${r.detail})` : ''}`);
+    }
   }
 }
 process.exit(failed ? 1 : 0);
