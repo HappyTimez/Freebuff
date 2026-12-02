@@ -12,7 +12,9 @@ jobs:
   gates:
     name: Cave City gates
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # The suite is ~7 min; a cold Playwright install has taken 8.5 min on its own, so the
+    # 15-minute budget could cancel a healthy run before the harness finished.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
