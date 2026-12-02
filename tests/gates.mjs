@@ -129,9 +129,13 @@ function check(build, gate, pass, detail = '') {
   console.log(`[${tag(build)}] ${mark}  ${gate}${suffix}`);
 }
 
-function skip(build, gate, reason) {
-  results.push({ build, gate, pass: null, detail: reason });
-  console.log(`[${tag(build)}] SKIP  ${gate}  (${reason})`);
+/**
+ * A skip is a gate that did not run. Expected skips are the declared "cannot observe this"
+ * cases (a build exposing no NPC position); every other skip fails the run.
+ */
+function skip(build, gate, reason, { expected = false } = {}) {
+  results.push({ build, gate, pass: null, detail: reason, expected });
+  console.log(`[${tag(build)}] SKIP  ${gate}  (${reason}${expected ? ' — expected' : ''})`);
 }
 
 const text = async (page, selector) => (await page.textContent(selector))?.replace(/\s+/g, ' ').trim() ?? '';
@@ -407,6 +411,7 @@ const readWorld = (page, id) =>
       const g = window.CaveCity2D;
       if (!g) return { missing: true };
       const pot = (g.breakables || []).find((b) => b.stoneId === 2) || null;
+      const rival = (g.npcs || []).find((n) => n.id === 'rival');
       const pick = (sid) => {
         const s = (g.stones || []).find((x) => x.id === sid);
         return s ? { taken: !!s.taken, hidden: !!s.hiddenInPot, x: s.x, y: s.y } : null;
@@ -418,11 +423,13 @@ const readWorld = (page, id) =>
         stone5: pick(5),
         stone2Count: (g.stones || []).filter((x) => x.id === 2).length,
         stone5Count: (g.stones || []).filter((x) => x.id === 5).length,
+        rival: rival ? { x: rival.x, y: rival.y, dropped: !!rival.dropped } : null,
       };
     }
     const g = window.CaveCity;
     if (!g) return { missing: true };
     const pot = (g.state?.breakables || []).find((b) => b.stoneId === 2) || null;
+    const rival = (g.state?.npcs || []).find((n) => n.id === 'rival');
     const pick = (sid) => {
       const s = (g.state?.stones || []).find((x) => x.id === sid);
       return s ? { taken: !!s.taken, hidden: !!s.hidden, x: s.x, y: s.z } : null;
@@ -434,6 +441,7 @@ const readWorld = (page, id) =>
       stone5: pick(5),
       stone2Count: (g.state?.stones || []).filter((x) => x.id === 2).length,
       stone5Count: (g.state?.stones || []).filter((x) => x.id === 5).length,
+      rival: rival ? { x: rival.x, y: rival.z, dropped: !!rival.dropped } : null,
     };
   }, id);
 
@@ -639,6 +647,53 @@ function crossingOutcome({ walk, signature, spawnMatches, shifted, where }) {
   };
 }
 
+/**
+ * Stand-off for a swing, in each build's world units: outside the pickup radius
+ * (15px / 1.55u) so a release is observable, inside the swing reach (30px / 2.5u).
+ */
+const SWING_STANDOFF = { '2d': 22, '3d': 2.1 };
+
+/** Stands off a target on one side, aims the club at it, and presses J (the real swing). */
+async function swingAt(page, id, target, attempt = 0) {
+  const r = SWING_STANDOFF[id];
+  const sides = [
+    { x: -r, y: 0 },
+    { x: r, y: 0 },
+    { x: 0, y: -r },
+    { x: 0, y: r },
+  ];
+  const side = sides[attempt % sides.length];
+  await teleportPlayer(page, id, target.x + side.x, target.y + side.y);
+  await nextFrames(page, 2);
+  await page.evaluate(
+    ([id, tx, ty]) => {
+      const p = (id === '2d' ? window.CaveCity2D : window.CaveCity).player;
+      if (id === '2d') {
+        const dx = tx - p.x;
+        const dy = ty - p.y;
+        // Both builds ignore facing at point-blank range; aim by the dominant axis anyway.
+        p.dir = Math.abs(dx) >= Math.abs(dy) ? (dx >= 0 ? 'right' : 'left') : (dy >= 0 ? 'down' : 'up');
+      } else {
+        p.dir = Math.atan2(tx - p.x, ty - p.z);
+      }
+    },
+    [id, target.x, target.y],
+  );
+  await page.keyboard.press('j');
+  await page.waitForTimeout(650); // one swing: 0.34s/0.4s windup plus the hit frame
+}
+
+/** Polls readWorld until the predicate holds, so a swing's windup never races the assertion. */
+async function pollWorld(page, id, done, timeout = 3000) {
+  const deadline = Date.now() + timeout;
+  let world = await readWorld(page, id);
+  while (Date.now() < deadline && !done(world)) {
+    await page.waitForTimeout(60);
+    world = await readWorld(page, id);
+  }
+  return world;
+}
+
 async function openContext(browser, viewport) {
   const errors = [];
   const context = await browser.newContext({ viewport });
@@ -760,6 +815,124 @@ async function runContractExtras(browser, origin, build) {
     errors.slice(0, 3).join(' | '),
   );
 
+  await context.close();
+}
+
+/* --------------------- gameplay: pot smash and rival bonk ------------------- */
+
+/**
+ * Plays the two quest beats that only exist in a run: smashing the Market pot with J to
+ * release stone 2, and bonking the Rival Caveman with J to drop stone 5. The save-seeded
+ * gates above prove restoration; these prove the mechanics that produce those saves.
+ */
+async function runGameplayPath(browser, origin, build) {
+  console.log(`[${tag(build.label)}] — pot smash and rival bonk`);
+  const { context, page, errors } = await openContext(browser, { width: 1440, height: 900 });
+
+  await page.goto(`${origin}/${build.file}`, { waitUntil: 'load' });
+  await page.evaluate(() => {
+    localStorage.clear();
+    sessionStorage.clear();
+  });
+  await page.reload({ waitUntil: 'load' });
+  await page.click('#newBtn');
+  await waitTitleHidden(page);
+  await nextFrames(page, 2);
+
+  const fresh = await readWorld(page, build.id);
+  if (fresh.missing) {
+    skip(build.label, 'J smashes the Mammoth Market pot', 'no debug handle exposed');
+  } else {
+    /* --- pot: hidden stone, J smash, release, pickup --- */
+    check(
+      build.label,
+      'the Mammoth Market stone starts hidden in an unbroken pot',
+      fresh.pot?.broken === false && fresh.stone2?.taken === false && fresh.stone2?.hidden === true,
+      `pot=${JSON.stringify(fresh.pot)} stone2=${JSON.stringify(fresh.stone2)}`,
+    );
+
+    // The pot may sit against a stall or wall, so try each side until a swing connects.
+    let smashed = fresh;
+    for (let attempt = 0; attempt < 4 && smashed.pot?.broken !== true; attempt += 1) {
+      await swingAt(page, build.id, fresh.pot, attempt);
+      smashed = await pollWorld(page, build.id, (w) => w.pot?.broken === true, 900);
+    }
+    check(build.label, 'J smashes the Mammoth Market pot', smashed.pot?.broken === true, `pot=${JSON.stringify(smashed.pot)}`);
+
+    const released = await pollWorld(page, build.id, (w) => w.stone2?.hidden === false, 1500);
+    check(
+      build.label,
+      'the smashed pot releases its stone in place',
+      released.stone2?.hidden === false &&
+        released.stone2?.taken === false &&
+        Math.hypot(released.stone2.x - fresh.pot.x, released.stone2.y - fresh.pot.y) <= 2 &&
+        released.count === '0/5',
+      `stone2=${JSON.stringify(released.stone2)} pot=(${fresh.pot.x},${fresh.pot.y}) count=${released.count}`,
+    );
+
+    await teleportPlayer(page, build.id, released.stone2.x, released.stone2.y);
+    const potCollected = await waitCount(page, '1/5');
+    check(build.label, 'the released pot stone can be collected', potCollected, await text(page, '#stoneCount'));
+    await forceSave(page);
+    const potSave = await readSave(page, build.key);
+    check(
+      build.label,
+      'the pot smash and pickup save pot2 and taken [2]',
+      potSave?.pot2 === true && JSON.stringify(potSave?.taken) === '[2]',
+      `pot2=${potSave?.pot2} taken=${JSON.stringify(potSave?.taken)}`,
+    );
+
+    /* --- rival: first bonk drops the fifth, then pickup --- */
+    const beforeBonk = await readWorld(page, build.id);
+    if (!beforeBonk.rival) {
+      // Declared expected: a build with no NPC position cannot be asked to prove the drop.
+      skip(build.label, 'bonking the rival drops the fifth stone', 'the build exposes no NPC position', { expected: true });
+    } else {
+      check(
+        build.label,
+        'the fifth stone does not exist before the rival is bonked',
+        beforeBonk.rival.dropped === false && beforeBonk.stone5Count === 0,
+        `rival=${JSON.stringify(beforeBonk.rival)} stone5Count=${beforeBonk.stone5Count}`,
+      );
+
+      // The rival patrols, so re-aim and swing again if it moved out of the first swing.
+      let bonked = beforeBonk;
+      for (let attempt = 0; attempt < 4 && bonked.rival?.dropped !== true; attempt += 1) {
+        await swingAt(page, build.id, bonked.rival, attempt);
+        bonked = await pollWorld(page, build.id, (w) => w.rival?.dropped === true || w.stone5Count > 0, 900);
+      }
+      check(
+        build.label,
+        'bonking the rival drops exactly one fifth stone',
+        bonked.rival?.dropped === true && bonked.stone5Count === 1,
+        `rival=${JSON.stringify(bonked.rival)} stone5Count=${bonked.stone5Count}`,
+      );
+
+      if (bonked.stone5) {
+        // The rival can step into pickup range before the hit lands, so the stone may already
+        // be taken; either way the count must reach 2/5 exactly once.
+        if (!bonked.stone5.taken) await teleportPlayer(page, build.id, bonked.stone5.x, bonked.stone5.y);
+        const fifthCollected = await waitCount(page, '2/5');
+        check(build.label, "the rival's dropped fifth stone can be collected", fifthCollected, await text(page, '#stoneCount'));
+        await forceSave(page);
+        const fifthSave = await readSave(page, build.key);
+        const savedTaken = [...(fifthSave?.taken ?? [])].sort((a, b) => a - b);
+        check(
+          build.label,
+          'collecting the rival stone saves taken [2,5] and fifth.dropped',
+          JSON.stringify(savedTaken) === '[2,5]' && fifthSave?.fifth?.dropped === true,
+          `taken=${JSON.stringify(fifthSave?.taken)} fifth=${JSON.stringify(fifthSave?.fifth)}`,
+        );
+      }
+    }
+  }
+
+  check(
+    build.label,
+    'no console errors in the pot smash and rival bonk flows',
+    errors.length === 0,
+    errors.slice(0, 3).join(' | '),
+  );
   await context.close();
 }
 
@@ -1349,6 +1522,7 @@ try {
     await runBuild(browser, origin, build);
     await runSkipTitle(browser, origin, build);
     await runContractExtras(browser, origin, build);
+    await runGameplayPath(browser, origin, build);
     await runTitleAt900(browser, origin, build);
     await runTitleKeyboard(browser, origin, build);
     await runSeenZoneHints(browser, origin, build);
@@ -1364,12 +1538,14 @@ try {
 const total = results.length;
 const passed = results.filter((r) => r.pass === true).length;
 const skipped = results.filter((r) => r.pass === null);
+const expectedSkips = skipped.filter((r) => r.expected);
+const unexpectedSkips = skipped.filter((r) => !r.expected);
 // A skip is a gate that did not run, so on these builds it is a coverage loss, not a pass.
-// --allow-skips exists only for a build documented to expose no debug handle.
+// Declared expected skips and --allow-skips are the only ways past it.
 const ALLOW_SKIPS = process.argv.includes('--allow-skips');
-failed = results.filter((r) => r.pass === false).length + (ALLOW_SKIPS ? 0 : skipped.length);
+failed = results.filter((r) => r.pass === false).length + (ALLOW_SKIPS ? 0 : unexpectedSkips.length);
 console.log(
-  `\n${passed}/${total} gates passed${skipped.length ? `, ${skipped.length} skipped${ALLOW_SKIPS ? '' : ' (an unexpected skip fails)'}` : ''}${failed ? ` — ${failed} failed` : ''}`,
+  `\n${passed}/${total} gates passed${skipped.length ? `, ${skipped.length} skipped${expectedSkips.length ? ` (${expectedSkips.length} expected)` : ''}${!ALLOW_SKIPS && unexpectedSkips.length ? ' (an unexpected skip fails)' : ''}` : ''}${failed ? ` — ${failed} failed` : ''}`,
 );
 if (failed) {
   console.log('\nFailures:');
@@ -1378,7 +1554,7 @@ if (failed) {
   }
   if (!ALLOW_SKIPS) {
     console.log('\nUnexpected skips (pass --allow-skips to permit them):');
-    for (const r of skipped) {
+    for (const r of unexpectedSkips) {
       console.log(`  - ${r.build}: ${r.gate}${r.detail ? ` (${r.detail})` : ''}`);
     }
   }
