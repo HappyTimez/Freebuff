@@ -41,18 +41,24 @@ const BUILDS = [
     fifthOffset: { x: 140, y: 0 },
     // The 2D build is fully self-contained: the prompt allows no CDN library at all.
     allowedExternal: [],
-    // Chief's Rock Hall centre in this build's player coordinates (62,50 tiles of 16px),
-    // and a legal approach point just outside its ellipse, reached before walking in.
-    districtTarget: { x: 62 * 16 + 8, y: 50 * 16 + 8 },
-    districtApproach: { x: 46 * 16 + 8, y: 40 * 16 + 8 },
-    // This map's districts in tile units. The walk coordinates above only mean something
-    // on this layout, so they are compared against the parsed DISTRICTS table: a match
-    // makes a district-less walk a regression, a mismatch makes it a different map.
+    // Player pixels to the DISTRICTS table's tiles: x / 16, y / 16.
+    grid: { cell: 16, gx0: 0, gz0: 0 },
+    // This map's districts in tile units, compared against the parsed DISTRICTS table: a
+    // match makes a district-less walk a regression, a mismatch makes it a different map.
     districts: [
       { name: 'TORCHLIT PLAZA', cx: 40, cz: 33, rx: 12.5, rz: 9.5 },
       { name: 'MAMMOTH MARKET', cx: 14, cz: 12, rx: 11, rz: 9.5 },
       { name: 'CRYSTAL POND', cx: 64, cz: 16, rx: 12, rz: 10 },
       { name: "CHIEF'S ROCK HALL", cx: 62, cz: 50, rx: 12, rz: 10 },
+    ],
+    // Key-walk routes in player pixels (tile * 16 + 8): each approach sits outside its
+    // district on a carved tunnel, each target inside it. The 2D HUD falls back to the
+    // nearest district name, so every approach is nearest the spawn plaza: a walk cannot
+    // report the district before the player is really inside its footprint.
+    crossings: [
+      { name: 'MAMMOTH MARKET', approach: { x: 30 * 16 + 8, y: 26 * 16 + 8 }, target: { x: 21 * 16 + 8, y: 18 * 16 + 8 } },
+      { name: 'CRYSTAL POND', approach: { x: 48 * 16 + 8, y: 26 * 16 + 8 }, target: { x: 56 * 16 + 8, y: 22 * 16 + 8 } },
+      { name: "CHIEF'S ROCK HALL", approach: { x: 46 * 16 + 8, y: 40 * 16 + 8 }, target: { x: 58 * 16 + 8, y: 47 * 16 + 8 } },
     ],
   },
   {
@@ -66,14 +72,22 @@ const BUILDS = [
     fifthOffset: { x: 6, z: 0 },
     // The one external reference the prompt allows, pinned to a single exact version.
     allowedExternal: ['https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js'],
-    // Chief's Rock Hall centre in world units: wx(58), wz(45); approach just outside it.
-    districtTarget: { x: 45, y: 31 },
-    districtApproach: { x: 27.5, y: 19.75 },
+    // World units to the DISTRICTS table's tiles: x / CELL + GW/2, z / CELL + GH/2.
+    grid: { cell: 2, gx0: 36, gz0: 30 },
     districts: [
       { name: 'TORCHLIT PLAZA', cx: 36, cz: 30, rx: 11.5, rz: 9.5 },
       { name: 'MAMMOTH MARKET', cx: 11, cz: 10, rx: 10, rz: 9, shape: 'r', rect: { x0: 3, z0: 3, x1: 19, z1: 17 } },
       { name: 'CRYSTAL POND', cx: 58, cz: 14, rx: 10, rz: 8 },
       { name: "CHIEF'S ROCK HALL", cx: 58, cz: 45, rx: 11, rz: 9 },
+    ],
+    // Key-walk routes in world units: 2 * (tile - 36) for x, 2 * (tile - 30) for z.
+    // Approaches sit outside every district on the carved tunnels, one to two tiles from
+    // the boundary, so the HUD reads CAVE CITY before the crossing and the district name
+    // only on entry. Short routes keep the camera-relative key mapping stable.
+    crossings: [
+      { name: 'MAMMOTH MARKET', approach: { x: -32, y: -24 }, target: { x: -36, y: -28 } },
+      { name: 'CRYSTAL POND', approach: { x: 28, y: -18 }, target: { x: 32, y: -22 } },
+      { name: "CHIEF'S ROCK HALL", approach: { x: 24, y: 20 }, target: { x: 40, y: 32 } },
     ],
   },
 ];
@@ -572,29 +586,108 @@ function mapSignature(source, build) {
   return { same: true };
 }
 
+/** The zone both builds spawn in; its hint is the first a run records. */
+const SPAWN_ZONE = 'TORCHLIT PLAZA';
+
+/** True when a player position really lies inside a district's tile footprint. */
+function atDistrict(build, district, pos) {
+  const gx = pos.x / build.grid.cell + build.grid.gx0;
+  const gz = pos.y / build.grid.cell + build.grid.gz0;
+  if (district.rect) {
+    const r = district.rect;
+    return gx >= r.x0 && gx <= r.x1 && gz >= r.z0 && gz <= r.z1;
+  }
+  const dx = (gx - district.cx) / district.rx;
+  const dz = (gz - district.cz) / district.rz;
+  return dx * dx + dz * dz <= 1;
+}
+
+/**
+ * Headless Chromium runs the 3D build at a low, clamped frame rate, so the camera needs a
+ * moment after a teleport to settle before its movement axes can be measured.
+ */
+const CAMERA_SETTLE = { '2d': 0, '3d': 900 };
+
+/**
+ * Measures the 3D build's camera-relative movement axes with a short real key press, then
+ * puts the player back. The 3D build steers by the screen (camera) axes and the camera
+ * bearing differs per district, so world-axis key choices can walk the wrong way.
+ */
+async function cameraBasis(page, id, at) {
+  const probe = async (key) => {
+    await page.keyboard.down(key);
+    await page.waitForTimeout(250);
+    await page.keyboard.up(key);
+    await page.waitForTimeout(80);
+    const moved = await readPlayer(page, id);
+    return moved ? { dx: moved.x - at.x, dy: moved.y - at.y } : null;
+  };
+  const unit = (dx, dy) => {
+    const len = Math.hypot(dx, dy);
+    return len > 0.05 ? { dx: dx / len, dy: dy / len } : null;
+  };
+
+  let basis = null;
+  const up = await probe('ArrowUp');
+  const forward = up && unit(up.dx, up.dy);
+  if (forward) {
+    basis = { fx: forward.dx, fz: forward.dy, rx: -forward.dy, rz: forward.dx };
+  } else {
+    // Up is blocked here; the right key still gives the bearing, with forward rotated 90°.
+    await teleportPlayer(page, id, at.x, at.y);
+    await nextFrames(page, 2);
+    await page.waitForTimeout(300);
+    const right = await probe('ArrowRight');
+    const side = right && unit(right.dx, right.dy);
+    if (side) basis = { fx: side.dy, fz: -side.dx, rx: side.dx, rz: side.dy };
+  }
+
+  await teleportPlayer(page, id, at.x, at.y);
+  await nextFrames(page, 2);
+  await page.waitForTimeout(500);
+  return basis;
+}
+
 /**
  * Walks with real key presses toward a target district, steering from the live player
- * position, and stops as soon as the HUD zone name changes. Returns { missing } when the
- * build exposes no debug handle, or { reached } with the new zone (null if it never left)
- * plus the position it ended on.
+ * position, and stops only once the HUD names that district AND the player is inside its
+ * footprint: the 2D HUD's nearest-district fallback cannot pass as a crossing on its own.
+ * Returns { missing } when the build exposes no debug handle, or { reached } with the new
+ * zone (null if it never arrived) plus the position it ended on.
  */
-async function walkToDistrict(page, id, target, originZone, timeoutMs = 45000) {
-  const deadline = Date.now() + timeoutMs;
+async function walkToDistrict(page, id, target, district, build, timeoutMs = 45000) {
+  if (CAMERA_SETTLE[id]) await page.waitForTimeout(CAMERA_SETTLE[id]);
   let pos = await readPlayer(page, id);
   if (!pos) return { missing: true };
+  const basis = id === '3d' ? await cameraBasis(page, id, pos) : null;
+  const deadline = Date.now() + timeoutMs;
   let stuck = 0;
   let sidestep = false;
+  const arrived = (at) => at.zone === district.name && atDistrict(build, district, at);
 
-  // Between districts the HUD falls back to CAVE CITY; only a real district name counts.
-  const crossed = (zone) => zone !== originZone && DISTRICT_NAMES.has(zone);
+  // 3D keys are screen-relative: project the target direction onto the measured camera
+  // axes and press the screen keys that move along it. 2D keys are already world axes.
+  const keysFor = (dx, dy) => {
+    if (!basis) {
+      return [
+        dx > 0 ? 'ArrowRight' : dx < 0 ? 'ArrowLeft' : null,
+        dy > 0 ? 'ArrowDown' : dy < 0 ? 'ArrowUp' : null,
+      ].filter(Boolean);
+    }
+    const len = Math.hypot(dx, dy) || 1;
+    const nx = dx / len;
+    const nz = dy / len;
+    const alongForward = nx * basis.fx + nz * basis.fz;
+    const alongRight = nx * basis.rx + nz * basis.rz;
+    return [
+      alongForward > 0.25 ? 'ArrowUp' : alongForward < -0.25 ? 'ArrowDown' : null,
+      alongRight > 0.25 ? 'ArrowRight' : alongRight < -0.25 ? 'ArrowLeft' : null,
+    ].filter(Boolean);
+  };
 
   while (Date.now() < deadline) {
-    if (crossed(pos.zone)) return { reached: pos.zone };
-    const dx = target.x - pos.x;
-    const dy = target.y - pos.y;
-    const horizontal = dx > 0 ? 'ArrowRight' : dx < 0 ? 'ArrowLeft' : null;
-    const vertical = dy > 0 ? 'ArrowDown' : dy < 0 ? 'ArrowUp' : null;
-    let keys = [horizontal, vertical].filter(Boolean);
+    if (arrived(pos)) return { reached: pos.zone, end: pos };
+    let keys = keysFor(target.x - pos.x, target.y - pos.y);
     if (sidestep && keys.length > 1) keys = [keys[keys.length - 1]]; // slide on one axis
     if (!keys.length) break;
 
@@ -607,9 +700,9 @@ async function walkToDistrict(page, id, target, originZone, timeoutMs = 45000) {
 
     const next = await readPlayer(page, id);
     if (!next) return { missing: true };
-    if (crossed(next.zone)) return { reached: next.zone };
+    if (arrived(next)) return { reached: next.zone, end: next };
 
-    if (Math.hypot(next.x - pos.x, next.y - pos.y) < 1.5) {
+    if (Math.hypot(next.x - pos.x, next.y - pos.y) < STUCK_STEP[id]) {
       stuck += 1;
       sidestep = stuck >= 2; // blocked straight ahead: try sliding along the other axis
       if (stuck >= 4) return { reached: null, end: next };
@@ -619,10 +712,8 @@ async function walkToDistrict(page, id, target, originZone, timeoutMs = 45000) {
     }
     pos = next;
   }
-  return { reached: crossed(pos.zone) ? pos.zone : null, end: pos };
+  return { reached: arrived(pos) ? pos.zone : null, end: pos };
 }
-
-const CROSSING_GATE = 'walking crosses into another district';
 
 /**
  * Decides the crossing gate from the walk result. Kept out of the browser work so the
@@ -646,6 +737,13 @@ function crossingOutcome({ walk, signature, spawnMatches, shifted, where }) {
     detail: `districts and spawn match this map, so a walk that ${blocked} is a collision or zone-detection regression (${where})`,
   };
 }
+
+/**
+ * Movement under this per 600ms hold means a wall, not progress. Headless Chromium advances
+ * the 3D build only ~1.3 world units a hold (dt clamp at a low frame rate), so the 2D pixel
+ * threshold would read that as stuck and abandon a walk that is still moving.
+ */
+const STUCK_STEP = { '2d': 1.5, '3d': 0.2 };
 
 /**
  * Stand-off for a swing, in each build's world units: outside the pickup radius
@@ -1086,7 +1184,12 @@ async function runSeenZoneHints(browser, origin, build) {
     .then(() => true)
     .catch(() => false);
   const first = await toast();
-  check(build.label, 'the first run shows the spawn zone toast', toastAppeared && first.text.length > 0, `${toastAppeared} "${first.text}"`);
+  check(
+    build.label,
+    'the first run toasts the spawn zone by name',
+    toastAppeared && first.text === SPAWN_ZONE,
+    `${toastAppeared} "${first.text}"`,
+  );
 
   await forceSave(page);
   const saved = await readSave(page, build.key);
@@ -1123,10 +1226,113 @@ async function runSeenZoneHints(browser, origin, build) {
   await context.close();
 }
 
+/* ------------------- crossing walks: all four districts ------------------- */
+
+/**
+ * Walks into every district with real key presses and checks each one's HUD name, toast
+ * and recorded seen hint. TORCHLIT PLAZA is where a run spawns, so its crossing is the
+ * spawn itself; the other three are walked in from a tunnel just outside their footprint.
+ */
+async function runDistrictWalk(browser, origin, build) {
+  console.log(`[${tag(build.label)}] — district crossings and zone hints`);
+  const { context, page, errors } = await openContext(browser, { width: 1440, height: 900 });
+  const source = await readFile(join(ROOT, build.file), 'utf8');
+  const signature = mapSignature(source, build);
+
+  await page.goto(`${origin}/${build.file}`, { waitUntil: 'load' });
+  await page.evaluate(() => {
+    localStorage.clear();
+    sessionStorage.clear();
+  });
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForSelector('#newBtn');
+  await page.click('#newBtn');
+  await waitFreshRun(page);
+
+  // The spawn district is the fourth. Its hint is the first toast a run records, so it is
+  // checked from the save rather than from a toast that would already be gone.
+  const plaza = build.districts.find((d) => d.name === SPAWN_ZONE);
+  const spawn = await readPlayer(page, build.id);
+  const spawnSave = await readSave(page, build.key);
+  const spawnHints = Array.isArray(spawnSave?.seenHints) ? spawnSave.seenHints : [];
+  const spawnMatches =
+    !!spawn && Math.hypot(spawn.x - build.spawn.x, spawn.y - (build.spawn.y ?? build.spawn.z)) < 1;
+  check(
+    build.label,
+    `spawns inside ${SPAWN_ZONE} and the HUD names it`,
+    !!spawn && !!plaza && spawn.zone === SPAWN_ZONE && atDistrict(build, plaza, spawn),
+    spawn ? `zone=${spawn.zone} at=(${spawn.x},${spawn.y})` : 'no player',
+  );
+  check(
+    build.label,
+    `the ${SPAWN_ZONE} hint is recorded as seen`,
+    spawnHints.includes(`zone:${SPAWN_ZONE}`),
+    JSON.stringify(spawnHints),
+  );
+
+  for (const crossing of build.crossings) {
+    const district = build.districts.find((d) => d.name === crossing.name);
+    const gate = `walking crosses into ${crossing.name} and the HUD names it`;
+    const hintGate = `entering ${crossing.name} toasts its name and records the seen hint`;
+
+    // Record every toast this walk shows, so a 2s hint cannot expire before it is read.
+    await page.evaluate(() => {
+      window.__zoneObserver?.disconnect();
+      const el = document.getElementById('toast');
+      window.__zoneToasts = [];
+      window.__zoneObserver = new MutationObserver(() => {
+        const shown = el.textContent.trim();
+        if (el.classList.contains('show') && shown && window.__zoneToasts[window.__zoneToasts.length - 1] !== shown) {
+          window.__zoneToasts.push(shown);
+        }
+      });
+      window.__zoneObserver.observe(el, { attributes: true, attributeFilter: ['class'], childList: true, subtree: true });
+    });
+
+    await teleportPlayer(page, build.id, crossing.approach.x, crossing.approach.y);
+    await nextFrames(page, 2);
+    const at = await readPlayer(page, build.id);
+    // The approach must be outside the district and must not already read its name, or the
+    // walk would pass without a crossing. That holds for both maps' chosen tunnel points.
+    const outside = !!at && !!district && !atDistrict(build, district, at) && at.zone !== crossing.name;
+    const walk = at ? await walkToDistrict(page, build.id, crossing.target, district, build, 30000) : { missing: true };
+    const end = walk.end ?? at;
+    const shifted = end ? Math.hypot(end.x - crossing.approach.x, end.y - crossing.approach.y) : 0;
+    const where = `spawn=${SPAWN_ZONE} approach=(${crossing.approach.x},${crossing.approach.y}) outside=${outside} map=${signature.same ? 'this map' : 'differs'} reached=${walk.reached ?? 'none'} shifted=${shifted.toFixed(2)}`;
+    const outcome = crossingOutcome({ walk, signature, spawnMatches, shifted, where });
+    const passed = outcome.kind === 'pass' && outside;
+
+    if (outcome.kind === 'skip') {
+      skip(build.label, gate, outcome.detail);
+      skip(build.label, hintGate, outcome.detail);
+      continue;
+    }
+
+    await nextFrames(page, 2);
+    const toasts = await page.evaluate(() => window.__zoneToasts ?? []);
+    const save = await readSave(page, build.key);
+    const hints = Array.isArray(save?.seenHints) ? save.seenHints : [];
+    check(
+      build.label,
+      gate,
+      passed,
+      `${where} zone=${end?.zone ?? '?'} at=(${end?.x ?? '?'},${end?.y ?? '?'})`,
+    );
+    check(
+      build.label,
+      hintGate,
+      passed && toasts.includes(crossing.name) && hints.includes(`zone:${crossing.name}`),
+      `toasts=${JSON.stringify(toasts)} seenHints=${JSON.stringify(hints)}`,
+    );
+  }
+
+  check(build.label, 'no console errors in the district walk', errors.length === 0, errors.slice(0, 3).join(' | '));
+  await context.close();
+}
+
 /* --------------------- external assets and libraries --------------------- */
 
 const INLINE_SCHEME = /^(?:#|data:|blob:|about:|mailto:|tel:|javascript:)/i;
-const DISTRICT_NAMES = new Set(['TORCHLIT PLAZA', 'MAMMOTH MARKET', 'CRYSTAL POND', "CHIEF'S ROCK HALL"]);
 // Namespace URIs are identifiers, not fetches; inline SVG/XML markup is self-contained.
 const NAMESPACE_URLS = new Set([
   'http://www.w3.org/2000/svg',
@@ -1244,36 +1450,10 @@ async function runNoExternalRefs(browser, origin, build) {
     check(build.label, 'loads the pinned three.js CDN it declares', missing.length === 0, `missing: ${missing.join(', ') || 'none'}`);
   }
 
-  // Play phase: start a run and walk into another district, so anything fetched while
-  // playing is caught. Only requests added after load count, so a load-time failure is
-  // reported once, by the load gate above.
-  const start = await readPlayer(page, build.id);
-  const spawnZone = (await text(page, '#zone')).trim();
+  // Play phase: start a run, so anything fetched while playing is caught. Only requests
+  // added after load count, so a load-time failure is reported once, by the load gate above.
   await page.click('#newBtn');
   await waitTitleHidden(page);
-
-  // Walk in from just outside the target district, so the boundary crossing is real
-  // key-driven movement without a 50-unit trek across the whole map. The coordinates are
-  // this map's, so a miss only counts as a regression when the map really is this one.
-  if (!start) {
-    skip(build.label, 'walking crosses into another district', 'no debug handle exposed');
-  } else {
-    const signature = mapSignature(source, build);
-    const at = { x: build.spawn.x, y: build.spawn.y ?? build.spawn.z };
-    const spawnMatches = Math.hypot(start.x - at.x, start.y - at.y) < 1;
-    const approach = build.districtApproach;
-
-    await teleportPlayer(page, build.id, approach.x, approach.y);
-    await nextFrames(page, 2);
-    const walk = await walkToDistrict(page, build.id, build.districtTarget, spawnZone, 15000);
-    const shifted = walk.end ? Math.hypot(walk.end.x - approach.x, walk.end.y - approach.y) : 0;
-    const where = `spawn=${spawnZone} at=(${start.x},${start.y}) map=${signature.same ? 'this map' : 'differs'} reached=${walk.reached ?? 'none'} shifted=${shifted.toFixed(2)}`;
-
-    const outcome = crossingOutcome({ walk, signature, spawnMatches, shifted, where });
-    if (outcome.kind === 'pass') check(build.label, CROSSING_GATE, true, outcome.detail);
-    else if (outcome.kind === 'skip') skip(build.label, CROSSING_GATE, outcome.detail);
-    else check(build.label, CROSSING_GATE, false, outcome.detail);
-  }
   await nextFrames(page, 5);
 
   const duringPlay = externalRefs().filter((url) => !onLoad.includes(url));
@@ -1473,7 +1653,9 @@ const FIXTURES = [
 
 async function runCrossingFixtures(browser, origin) {
   console.log('\nCrossing gate fixtures');
-  const build = BUILDS[0]; // the fixtures reuse the 2D map's spawn and walk coordinates
+  const build = BUILDS[0]; // the fixtures reuse the 2D map's spawn and hall walk coordinates
+  const hall = build.districts.find((d) => d.name === "CHIEF'S ROCK HALL");
+  const route = build.crossings.find((c) => c.name === hall.name);
   for (const fixture of FIXTURES) {
     const name = fixture.file.split('/').pop();
     const source = await readFile(join(ROOT, fixture.file), 'utf8');
@@ -1487,11 +1669,11 @@ async function runCrossingFixtures(browser, origin) {
     const signature = mapSignature(source, build);
     const at = { x: build.spawn.x, y: build.spawn.y };
     const spawnMatches = !!start && Math.hypot(start.x - at.x, start.y - at.y) < 1;
-    const approach = build.districtApproach;
+    const approach = route.approach;
 
     if (start) await teleportPlayer(page, '2d', approach.x, approach.y);
     await nextFrames(page, 2);
-    const walk = start ? await walkToDistrict(page, '2d', build.districtTarget, spawnZone, 15000) : { missing: true };
+    const walk = start ? await walkToDistrict(page, '2d', route.target, hall, build, 15000) : { missing: true };
     const shifted = walk.end ? Math.hypot(walk.end.x - approach.x, walk.end.y - approach.y) : 0;
     const where = `spawn=${spawnZone} at=(${start?.x},${start?.y}) map=${signature.same ? 'this map' : 'differs'} reached=${walk.reached ?? 'none'} shifted=${shifted.toFixed(2)}`;
 
@@ -1526,6 +1708,7 @@ try {
     await runTitleAt900(browser, origin, build);
     await runTitleKeyboard(browser, origin, build);
     await runSeenZoneHints(browser, origin, build);
+    await runDistrictWalk(browser, origin, build);
     await runNoExternalRefs(browser, origin, build);
   }
   await runCrossingFixtures(browser, origin);
