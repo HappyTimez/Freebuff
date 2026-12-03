@@ -603,50 +603,24 @@ function atDistrict(build, district, pos) {
 }
 
 /**
- * Headless Chromium runs the 3D build at a low, clamped frame rate, so the camera needs a
- * moment after a teleport to settle before its movement axes can be measured.
+ * Reads the 3D build's camera-relative movement basis from the live camera. The build moves
+ * along the screen axes derived from the camera-to-player vector, and the camera bearing
+ * differs per district, so read it for every hold instead of assuming world axes.
  */
-const CAMERA_SETTLE = { '2d': 0, '3d': 900 };
-
-/**
- * Measures the 3D build's camera-relative movement axes with a short real key press, then
- * puts the player back. The 3D build steers by the screen (camera) axes and the camera
- * bearing differs per district, so world-axis key choices can walk the wrong way.
- */
-async function cameraBasis(page, id, at) {
-  const probe = async (key) => {
-    await page.keyboard.down(key);
-    await page.waitForTimeout(250);
-    await page.keyboard.up(key);
-    await page.waitForTimeout(80);
-    const moved = await readPlayer(page, id);
-    return moved ? { dx: moved.x - at.x, dy: moved.y - at.y } : null;
-  };
-  const unit = (dx, dy) => {
-    const len = Math.hypot(dx, dy);
-    return len > 0.05 ? { dx: dx / len, dy: dy / len } : null;
-  };
-
-  let basis = null;
-  const up = await probe('ArrowUp');
-  const forward = up && unit(up.dx, up.dy);
-  if (forward) {
-    basis = { fx: forward.dx, fz: forward.dy, rx: -forward.dy, rz: forward.dx };
-  } else {
-    // Up is blocked here; the right key still gives the bearing, with forward rotated 90°.
-    await teleportPlayer(page, id, at.x, at.y);
-    await nextFrames(page, 2);
-    await page.waitForTimeout(300);
-    const right = await probe('ArrowRight');
-    const side = right && unit(right.dx, right.dy);
-    if (side) basis = { fx: side.dy, fz: -side.dx, rx: side.dx, rz: side.dy };
-  }
-
-  await teleportPlayer(page, id, at.x, at.y);
-  await nextFrames(page, 2);
-  await page.waitForTimeout(500);
-  return basis;
-}
+const cameraBasis = (page) =>
+  page.evaluate(() => {
+    const g = window.CaveCity;
+    if (!g?.player || !g.camera || !g.input) return null;
+    const p = g.player;
+    const c = g.camera.position;
+    const dx = p.x - c.x;
+    const dz = p.z - c.z;
+    const len = Math.hypot(dx, dz);
+    // Same fallback as updatePlayer: the camera sits on the player when it is occluded.
+    const fx = len > 0.05 ? dx / len : -Math.sin(g.input.camYaw);
+    const fz = len > 0.05 ? dz / len : -Math.cos(g.input.camYaw);
+    return { fx, fz, rx: -fz, rz: fx };
+  });
 
 /**
  * Walks with real key presses toward a target district, steering from the live player
@@ -656,18 +630,16 @@ async function cameraBasis(page, id, at) {
  * zone (null if it never arrived) plus the position it ended on.
  */
 async function walkToDistrict(page, id, target, district, build, timeoutMs = 45000) {
-  if (CAMERA_SETTLE[id]) await page.waitForTimeout(CAMERA_SETTLE[id]);
   let pos = await readPlayer(page, id);
   if (!pos) return { missing: true };
-  const basis = id === '3d' ? await cameraBasis(page, id, pos) : null;
   const deadline = Date.now() + timeoutMs;
   let stuck = 0;
   let sidestep = false;
   const arrived = (at) => at.zone === district.name && atDistrict(build, district, at);
 
-  // 3D keys are screen-relative: project the target direction onto the measured camera
-  // axes and press the screen keys that move along it. 2D keys are already world axes.
-  const keysFor = (dx, dy) => {
+  // 3D keys are screen-relative: project the target direction onto the live camera axes
+  // and press the screen keys that move along it. 2D keys are already world axes.
+  const keysFor = (basis, dx, dy) => {
     if (!basis) {
       return [
         dx > 0 ? 'ArrowRight' : dx < 0 ? 'ArrowLeft' : null,
@@ -687,7 +659,8 @@ async function walkToDistrict(page, id, target, district, build, timeoutMs = 450
 
   while (Date.now() < deadline) {
     if (arrived(pos)) return { reached: pos.zone, end: pos };
-    let keys = keysFor(target.x - pos.x, target.y - pos.y);
+    const basis = id === '3d' ? await cameraBasis(page) : null;
+    let keys = keysFor(basis, target.x - pos.x, target.y - pos.y);
     if (sidestep && keys.length > 1) keys = [keys[keys.length - 1]]; // slide on one axis
     if (!keys.length) break;
 
