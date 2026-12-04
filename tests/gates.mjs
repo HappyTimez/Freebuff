@@ -95,6 +95,211 @@ const BUILDS = [
 
 const SETTINGS_KEY = 'caveCity.settings.v1';
 
+/**
+ * Map-physics coordinates, in the same tile units as each build's DISTRICTS table. A
+ * coordinate pair is converted through the build's grid, so the 2D and 3D routes stay
+ * readable next to the maps they follow. Collision checks assert the player approached a
+ * known barrier and stopped before crossing it; the mutants below prove those assertions
+ * can fail.
+ */
+const PHYSICS = {
+  '2d': {
+    collision: {
+      wall: {
+        from: [29, 33],
+        toward: [27, 33],
+        moved: 8,
+        // The mutated wall is tile (27,33); its east face is the side the probe approaches.
+        // The band keeps the stop at that face instead of anywhere west of the district.
+        pass: (p, b) => {
+          const wall = tileWorld(b, [27, 33]);
+          return p.x >= wall.x + 8 && p.x <= wall.x + 15 && Math.abs(p.y - wall.y) <= 2;
+        },
+        past: (p, b) => p.x < tileWorld(b, [27, 33]).x + 8,
+      },
+      stall: {
+        from: [15, 15],
+        toward: [18, 15],
+        moved: 4,
+        pass: (p, b) => {
+          const stall = tileWorld(b, [16, 15]);
+          return p.x >= stall.x - 10 && p.x <= stall.x - 5 && Math.abs(p.y - stall.y) <= 2;
+        },
+      },
+      water: {
+        from: [58, 20],
+        toward: [58, 17],
+        moved: 8,
+        pass: (p, b) => {
+          const water = tileWorld(b, [58, 18]);
+          return p.y >= water.y + 8 && p.y <= water.y + 15 && Math.abs(p.x - water.x) <= 2;
+        },
+      },
+    },
+    routes: {
+      market: {
+        district: 'MAMMOTH MARKET',
+        waypoints: [[39, 35], [37, 34], [35, 33], [34, 31], [33, 29], [31, 28], [29, 26], [27, 24], [25, 22], [23, 20], [21, 18], [20, 18], [18, 16], [15, 14], [13, 12]],
+      },
+      pond: {
+        district: 'CRYSTAL POND',
+        waypoints: [[40, 33], [44, 31], [48, 28], [52, 25], [55, 23], [58, 22], [60, 21]],
+      },
+      hall: {
+        district: "CHIEF'S ROCK HALL",
+        waypoints: [[40, 33], [44, 37], [48, 40], [52, 43], [55, 45], [58, 47]],
+      },
+      pot: {
+        waypoints: [[39, 35], [37, 34], [35, 33], [34, 31], [33, 29], [31, 28], [29, 26], [27, 24], [25, 22], [23, 20], [21, 18], [20, 18], [18, 16], [15, 14], [13, 12], [12, 11], [11, 10]],
+        target: 'pot',
+        near: 30,
+      },
+      rival: {
+        waypoints: [[40, 33], [44, 31], [48, 28], [52, 25], [55, 23], [58, 22], [60, 21]],
+        target: 'rival',
+        near: 40,
+      },
+      stone3: {
+        waypoints: [[40, 33], [44, 31], [48, 28], [52, 25], [55, 23], [58, 22], [60, 21], [63, 21], [66, 22], [68, 23]],
+        jumpTo: [71, 23],
+        target: 'stone3',
+        near: 12,
+      },
+    },
+  },
+  '3d': {
+    collision: {
+      wall: {
+        from: [26, 30],
+        toward: [23, 30],
+        moved: 1.5,
+        pass: (p, b) => {
+          const wall = tileWorld(b, [24, 30]);
+          return p.x >= wall.x + 1 && p.x <= wall.x + 2.4 && Math.abs(p.y - wall.y) <= 3.2;
+        },
+        past: (p, b) => p.x < tileWorld(b, [24, 30]).x + 1,
+      },
+      stall: {
+        from: [9, 12],
+        toward: [5, 12],
+        moved: 1.5,
+        pass: (p, b) => {
+          const stall = tileWorld(b, [6, 12]);
+          return (
+            Math.hypot(p.x - stall.x, p.y - stall.y) >= 2.3 &&
+            Math.hypot(p.x - stall.x, p.y - stall.y) <= 3.2 &&
+            Math.abs(p.y - stall.y) <= 2
+          );
+        },
+      },
+      water: {
+        from: [58, 20],
+        toward: [58, 17],
+        moved: 1.5,
+        pass: (p, b) => {
+          const water = tileWorld(b, [58, 18]);
+          return p.y >= water.y + 0.8 && p.y <= water.y + 2 && Math.abs(p.x - water.x) <= 1.2;
+        },
+      },
+    },
+    routes: {
+      market: {
+        district: 'MAMMOTH MARKET',
+        waypoints: [[36, 34], [33, 31], [30, 28], [27, 25], [24, 23], [21, 20], [18, 18], [15, 17], [12, 15]],
+      },
+      pond: {
+        district: 'CRYSTAL POND',
+        waypoints: [[36, 34], [37, 34], [38, 34], [39, 33], [40, 32], [41, 31], [42, 30], [43, 29], [44, 28], [45, 27], [46, 26], [46, 25], [47, 24], [48, 23], [49, 23], [50, 22], [51, 21], [52, 21], [53, 21], [54, 21], [55, 21], [56, 21], [57, 21], [58, 21]],
+      },
+      hall: {
+        district: "CHIEF'S ROCK HALL",
+        waypoints: [[36, 34], [37, 34], [38, 34], [39, 34], [39, 35], [40, 35], [41, 35], [42, 35], [43, 35], [44, 35], [45, 36], [46, 37], [47, 38], [48, 39], [49, 40], [50, 41], [51, 42], [52, 42], [53, 42], [54, 42], [55, 43], [56, 44]],
+      },
+      pot: {
+        waypoints: [[36, 34], [35, 33], [34, 32], [33, 31], [32, 30], [31, 29], [30, 28], [29, 27], [28, 26], [27, 25], [26, 24], [25, 24], [24, 23], [23, 22], [22, 21], [21, 20], [20, 20], [19, 19], [18, 18], [17, 18], [16, 17], [15, 17], [14, 17], [13, 16], [12, 15], [11, 13], [10, 11], [10, 9]],
+        target: 'pot',
+        near: 3.5,
+      },
+      rival: {
+        waypoints: [[36, 34], [37, 34], [38, 34], [39, 33], [40, 32], [41, 31], [42, 30], [43, 29], [44, 28], [45, 27], [46, 26], [46, 25], [47, 24], [48, 23], [49, 23], [50, 22], [51, 21], [52, 21], [53, 21], [54, 21], [55, 21], [56, 21], [57, 21], [58, 21], [58, 20], [59, 20]],
+        target: 'rival',
+        near: 14,
+      },
+      stone3: {
+        waypoints: [[36, 34], [37, 34], [38, 34], [39, 33], [40, 32], [41, 31], [42, 30], [43, 29], [44, 28], [45, 27], [46, 26], [46, 25], [47, 24], [48, 23], [49, 23], [50, 22], [51, 21], [52, 21], [53, 21], [54, 21], [55, 21], [56, 21], [57, 21], [58, 21], [58, 20], [59, 20]],
+        finalDist: 0.8,
+        jumpTo: [62, 20],
+        target: 'stone3',
+        near: 1.2,
+      },
+    },
+  },
+};
+
+/**
+ * Source mutations used only to prove the new gates can fail. Each anchor is asserted, so
+ * a refactor that moves the map code cannot turn a mutant into a silent no-op.
+ */
+const MUTANTS = {
+  '2d:wall': {
+    why: 'removes the plaza wall beside the collision probe',
+    apply(source) {
+      return replaceOnce(
+        source,
+        'function paintMap() {',
+        'function paintMap() {\n    setT(27, 33, T.PATH);',
+      );
+    },
+  },
+  '2d:tunnel': {
+    why: 'seals the tunnel between the plaza and the market',
+    // The seal fills x 28..32, y 24..28; a route blocked by it ends at the south mouth.
+    stallZone: (p, b) => {
+      const t = tileOf(b, p);
+      return t.gx >= 28 && t.gx <= 34 && t.gz >= 28 && t.gz <= 31;
+    },
+    apply(source) {
+      return replaceOnce(
+        source,
+        'function paintMap() {',
+        'function paintMap() {\n    for (var my = 24; my <= 28; my++) for (var mx = 28; mx <= 32; mx++) setT(mx, my, T.WALL);',
+      );
+    },
+  },
+  '3d:wall': {
+    why: 'removes the plaza wall beside the collision probe',
+    apply(source) {
+      return replaceOnce(
+        source,
+        'function buildTerrain() {',
+        'function buildTerrain() {\n    for (let mz = 29; mz <= 32; mz++) setT(24, mz, T.PATH);',
+      );
+    },
+  },
+  '3d:tunnel': {
+    why: 'seals the tunnel between the plaza and the market',
+    // The seal fills x 26..30, z 22..26; a route blocked by it ends at the south mouth.
+    stallZone: (p, b) => {
+      const t = tileOf(b, p);
+      return t.gx >= 25 && t.gx <= 31 && t.gz >= 26 && t.gz <= 29;
+    },
+    apply(source) {
+      return replaceOnce(
+        source,
+        'function buildTerrain() {',
+        'function buildTerrain() {\n    for (let mz = 22; mz <= 26; mz++) for (let mx = 26; mx <= 30; mx++) setT(mx, mz, T.WALL);',
+      );
+    },
+  },
+};
+
+function replaceOnce(source, anchor, replacement) {
+  const at = source.indexOf(anchor);
+  if (at < 0) throw new Error(`mutant anchor missing: ${anchor}`);
+  if (source.indexOf(anchor, at + anchor.length) >= 0) throw new Error(`mutant anchor is not unique: ${anchor}`);
+  return source.slice(0, at) + replacement + source.slice(at + anchor.length);
+}
+
 /* ---------------------------------- server --------------------------------- */
 
 function startServer() {
@@ -112,7 +317,17 @@ function startServer() {
         res.writeHead(403);
         return res.end();
       }
-      const body = await readFile(file);
+      let body = await readFile(file);
+      const mutant = url.searchParams.get('mutant');
+      if (mutant) {
+        const build = BUILDS.find((b) => `/${b.file}` === pathname);
+        const spec = build && MUTANTS[`${build.id}:${mutant}`];
+        if (!spec) {
+          res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+          return res.end('unknown mutant');
+        }
+        body = spec.apply(body.toString('utf8'));
+      }
       res.writeHead(200, {
         'content-type': MIME[extname(file).toLowerCase()] ?? 'application/octet-stream',
         'cache-control': 'no-store',
@@ -435,6 +650,7 @@ const readWorld = (page, id) =>
         count,
         pot: pot ? { broken: !!pot.broken, x: pot.x, y: pot.y } : null,
         stone2: pick(2),
+        stone3: pick(3),
         stone5: pick(5),
         stone2Count: (g.stones || []).filter((x) => x.id === 2).length,
         stone5Count: (g.stones || []).filter((x) => x.id === 5).length,
@@ -453,6 +669,7 @@ const readWorld = (page, id) =>
       count,
       pot: pot ? { broken: !!pot.broken, x: pot.x, y: pot.z } : null,
       stone2: pick(2),
+      stone3: pick(3),
       stone5: pick(5),
       stone2Count: (g.state?.stones || []).filter((x) => x.id === 2).length,
       stone5Count: (g.state?.stones || []).filter((x) => x.id === 5).length,
@@ -681,45 +898,53 @@ const cameraBasis = (page) =>
   });
 
 /**
+ * Screen keys that move toward a world-space direction. 2D has no camera basis, so its
+ * arrows are world axes; 3D projects the direction onto the live camera axes.
+ */
+function directionKeys(basis, dx, dy) {
+  if (!basis) {
+    return [
+      dx > 0 ? 'ArrowRight' : dx < 0 ? 'ArrowLeft' : null,
+      dy > 0 ? 'ArrowDown' : dy < 0 ? 'ArrowUp' : null,
+    ].filter(Boolean);
+  }
+  const len = Math.hypot(dx, dy) || 1;
+  const nx = dx / len;
+  const nz = dy / len;
+  const alongForward = nx * basis.fx + nz * basis.fz;
+  const alongRight = nx * basis.rx + nz * basis.rz;
+  return [
+    alongForward > 0.25 ? 'ArrowUp' : alongForward < -0.25 ? 'ArrowDown' : null,
+    alongRight > 0.25 ? 'ArrowRight' : alongRight < -0.25 ? 'ArrowLeft' : null,
+  ].filter(Boolean);
+}
+
+/**
  * Walks with real key presses toward a target district, steering from the live player
  * position, and stops only once the HUD names that district AND the player is inside its
  * footprint: the 2D HUD's nearest-district fallback cannot pass as a crossing on its own.
  * Returns { missing } when the build exposes no debug handle, or { reached } with the new
  * zone (null if it never arrived) plus the position it ended on.
  */
-async function walkToDistrict(page, id, target, district, build, timeoutMs = 45000) {
+async function walkToPoint(
+  page,
+  id,
+  target,
+  { timeoutMs = 45000, arriveDist = 2, arrived = null, holdMs = null, holdFrames = 10 } = {},
+) {
   await settleCamera(page, id);
   let pos = await readPlayer(page, id);
   if (!pos) return { missing: true };
   const deadline = Date.now() + timeoutMs;
   let stuck = 0;
   let sidestep = false;
-  const arrived = (at) => at.zone === district.name && atDistrict(build, district, at);
-
-  // 3D keys are screen-relative: project the target direction onto the live camera axes
-  // and press the screen keys that move along it. 2D keys are already world axes.
-  const keysFor = (basis, dx, dy) => {
-    if (!basis) {
-      return [
-        dx > 0 ? 'ArrowRight' : dx < 0 ? 'ArrowLeft' : null,
-        dy > 0 ? 'ArrowDown' : dy < 0 ? 'ArrowUp' : null,
-      ].filter(Boolean);
-    }
-    const len = Math.hypot(dx, dy) || 1;
-    const nx = dx / len;
-    const nz = dy / len;
-    const alongForward = nx * basis.fx + nz * basis.fz;
-    const alongRight = nx * basis.rx + nz * basis.rz;
-    return [
-      alongForward > 0.25 ? 'ArrowUp' : alongForward < -0.25 ? 'ArrowDown' : null,
-      alongRight > 0.25 ? 'ArrowRight' : alongRight < -0.25 ? 'ArrowLeft' : null,
-    ].filter(Boolean);
-  };
+  const done = (at) =>
+    arrived ? arrived(at) : Math.hypot(target.x - at.x, target.y - at.y) <= arriveDist;
 
   while (Date.now() < deadline) {
-    if (arrived(pos)) return { reached: pos.zone, end: pos };
+    if (done(pos)) return { reached: true, end: pos };
     const basis = id === '3d' ? await cameraBasis(page) : null;
-    let keys = keysFor(basis, target.x - pos.x, target.y - pos.y);
+    let keys = directionKeys(basis, target.x - pos.x, target.y - pos.y);
     if (sidestep && keys.length > 1) keys = [keys[keys.length - 1]]; // slide on one axis
     if (!keys.length) break;
 
@@ -729,14 +954,20 @@ async function walkToDistrict(page, id, target, district, build, timeoutMs = 450
     // stuck. Its animation loop still moves the player on every frame it gets.
     await page.keyboard.down('ShiftLeft'); // sprint
     for (const key of keys) await page.keyboard.down(key);
-    if (id === '3d') await heldFrames(page, 10);
-    else await page.waitForTimeout(600);
+    if (id === '3d') await heldFrames(page, holdFrames);
+    else {
+      // Recompute the hold as the player closes in: a fixed 600ms sprint overshoots a
+      // waypoint and oscillates around it. The district walks take the long end; a route
+      // waypoint a few pixels away gets a short tap.
+      const ms = holdMs ?? Math.max(90, Math.min(600, Math.round((Math.hypot(target.x - pos.x, target.y - pos.y) / 104) * 1000)));
+      await page.waitForTimeout(ms);
+    }
     for (const key of keys) await page.keyboard.up(key);
     await page.keyboard.up('ShiftLeft');
 
     const next = await readPlayer(page, id);
     if (!next) return { missing: true };
-    if (arrived(next)) return { reached: next.zone, end: next };
+    if (done(next)) return { reached: true, end: next };
 
     if (Math.hypot(next.x - pos.x, next.y - pos.y) < STUCK_STEP[id]) {
       stuck += 1;
@@ -748,7 +979,124 @@ async function walkToDistrict(page, id, target, district, build, timeoutMs = 450
     }
     pos = next;
   }
-  return { reached: arrived(pos) ? pos.zone : null, end: pos };
+  return { reached: done(pos), end: pos };
+}
+
+/**
+ * Walks into a district and returns the old { reached: zone } shape, so the existing
+ * crossing gates and their fixtures keep one implementation of the steering loop.
+ */
+async function walkToDistrict(page, id, target, district, build, timeoutMs = 45000) {
+  const result = await walkToPoint(page, id, target, {
+    timeoutMs,
+    arrived: (at) => at.zone === district.name && atDistrict(build, district, at),
+  });
+  return {
+    missing: result.missing,
+    reached: result.reached ? result.end.zone : null,
+    end: result.end,
+  };
+}
+
+/** Converts a tile coordinate from the map tables into the build's world units. */
+function tileWorld(build, [gx, gz]) {
+  return {
+    x: (gx - build.grid.gx0 + 0.5) * build.grid.cell,
+    y: (gz - build.grid.gz0 + 0.5) * build.grid.cell,
+  };
+}
+
+/** Converts a world point back to fractional tile coordinates for zone checks. */
+function tileOf(build, p) {
+  return {
+    gx: p.x / build.grid.cell + build.grid.gx0 - 0.5,
+    gz: p.y / build.grid.cell + build.grid.gz0 - 0.5,
+  };
+}
+
+const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+/**
+ * Key-walks a sequence of tile waypoints from wherever the player stands. The 3D paths are
+ * sampled every tile so the steering loop stays on the carved route; the 2D paths are
+ * spaced at turns. Each waypoint is a pass/fail step: a route that stalls reports the index
+ * and position instead of a bare timeout.
+ */
+async function walkRoute(
+  page,
+  id,
+  build,
+  waypoints,
+  { finalDist = 12, segmentTimeout = 20000 } = {},
+) {
+  let last = null;
+  for (let i = 0; i < waypoints.length; i += 1) {
+    const target = tileWorld(build, waypoints[i]);
+    const isLast = i === waypoints.length - 1;
+    const result = await walkToPoint(page, id, target, {
+      timeoutMs: segmentTimeout,
+      // The 3D routes are sampled every tile, so a loose intermediate tolerance would let
+      // the player cut a corner into the wall beside the next waypoint and stall there.
+      arriveDist: isLast ? finalDist : id === '2d' ? 22 : 1.2,
+    });
+    if (result.missing) return result;
+    if (!result.reached) return { reached: false, at: i, target, end: result.end };
+    last = result.end;
+  }
+  return { reached: true, end: last };
+}
+
+/** Jumps while holding the keys toward a world-space target; no teleport. */
+async function jumpToward(page, id, target, { holdMs = 750, holdFrames = 60 } = {}) {
+  // 60 real 3D frames clear the gap with margin even when the route stops a few tenths
+  // short of the launch tile; 30 frames could land on the near edge.
+  const before = await readPlayer(page, id);
+  if (!before) return { missing: true };
+  const basis = id === '3d' ? await cameraBasis(page) : null;
+  const dx = target.x - before.x;
+  const dy = target.y - before.y;
+  // The 2D gap is a one-tile mud strip, so keying the tiny cross-axis offset makes the
+  // player slide along the barrier. The 3D jump needs the diagonal to settle into the gap.
+  const keys =
+    id === '2d'
+      ? directionKeys(basis, Math.abs(dx) >= Math.abs(dy) ? dx : 0, Math.abs(dy) > Math.abs(dx) ? dy : 0)
+      : directionKeys(basis, dx, dy);
+  if (!keys.length) return { before, after: before, missingKeys: true };
+  await page.keyboard.down('ShiftLeft');
+  for (const key of keys) await page.keyboard.down(key);
+  await page.keyboard.press('Space');
+  if (id === '3d') await heldFrames(page, holdFrames);
+  else await page.waitForTimeout(holdMs);
+  for (const key of keys) await page.keyboard.up(key);
+  await page.keyboard.up('ShiftLeft');
+  await nextFrames(page, 2);
+  return { before, after: await readPlayer(page, id) };
+}
+
+/** Holds movement toward a barrier and returns the position the build stopped it at. */
+async function holdToward(page, id, from, toward, { holdMs = 800, holdFrames = 50, teleport = true } = {}) {
+  if (teleport) {
+    await teleportPlayer(page, id, from.x, from.y);
+    await settleCamera(page, id);
+  }
+  await nextFrames(page, 2);
+  const before = await readPlayer(page, id);
+  if (!before) return { missing: true };
+  const basis = id === '3d' ? await cameraBasis(page) : null;
+  const keys = directionKeys(basis, toward.x - from.x, toward.y - from.y);
+  if (!keys.length) return { before, after: before, missingKeys: true };
+  await page.keyboard.down('ShiftLeft');
+  for (const key of keys) await page.keyboard.down(key);
+  if (id === '3d') await heldFrames(page, holdFrames);
+  else await page.waitForTimeout(holdMs);
+  for (const key of keys) await page.keyboard.up(key);
+  await page.keyboard.up('ShiftLeft');
+  const after = await readPlayer(page, id);
+  return {
+    before,
+    after,
+    moved: after ? distance(before, after) : 0,
+  };
 }
 
 /**
@@ -1400,6 +1748,216 @@ async function runDistrictWalk(browser, origin, build) {
   await context.close();
 }
 
+/* ------------------- map physics: barriers and full routes ------------------ */
+
+/**
+ * Walks into a wall, a market stall and deep water and asserts the build's own collision
+ * stops the player before the barrier. Coordinates are tile points on this map (the same
+ * table the district walks use), so a map change skips rather than silently testing a
+ * different place.
+ */
+async function runMapPhysics(browser, origin, build) {
+  console.log(`[${tag(build.label)}] — map collision and spawn routes`);
+  const source = await readFile(join(ROOT, build.file), 'utf8');
+  const signature = mapSignature(source, build);
+  const physics = PHYSICS[build.id];
+  const { context, page, errors } = await openContext(browser, { width: 1440, height: 900 });
+
+  await page.goto(`${origin}/${build.file}`, { waitUntil: 'load' });
+  await page.evaluate(() => {
+    localStorage.clear();
+    sessionStorage.clear();
+  });
+  await page.reload({ waitUntil: 'load' });
+  await page.click('#newBtn');
+  await waitFreshRun(page);
+  await setDrawing(page, build.id, false);
+
+  if (!signature.same) {
+    const detail = `map geometry differs — ${signature.why}`;
+    for (const name of Object.keys(physics.collision)) {
+      skip(build.label, `walking into a ${name} stops the player`, detail);
+    }
+    for (const name of Object.keys(physics.routes)) {
+      skip(build.label, `key-walks from spawn to ${name}`, detail);
+    }
+    await context.close();
+    return;
+  }
+
+  const spawn = { x: build.spawn.x, y: build.spawn.y ?? build.spawn.z };
+  const resetSpawn = async () => {
+    await teleportPlayer(page, build.id, spawn.x, spawn.y);
+    await settleCamera(page, build.id);
+    await nextFrames(page, 2);
+  };
+
+  for (const [name, spec] of Object.entries(physics.collision)) {
+    const from = tileWorld(build, spec.from);
+    const toward = tileWorld(build, spec.toward);
+    const result = await holdToward(page, build.id, from, toward);
+    // No further input: a stopped player must not keep drifting inside the accepted band.
+    // (Pushing again would measure movement along the barrier, not stationarity.)
+    if (build.id === '2d') await page.waitForTimeout(150);
+    else await nextFrames(page, 5);
+    const rest = await readPlayer(page, build.id);
+    const drift = rest && result.after ? distance(result.after, rest) : Infinity;
+    const stopped = drift <= (build.id === '2d' ? 0.5 : 0.05);
+    const pass =
+      !!result.before &&
+      !result.missing &&
+      result.moved >= spec.moved &&
+      spec.pass(result.after ?? result.before, build) &&
+      stopped;
+    check(
+      build.label,
+      `walking into a ${name} stops the player`,
+      pass,
+      result.before && result.after
+        ? `from=(${result.before.x.toFixed(2)},${result.before.y.toFixed(2)}) to=(${result.after.x.toFixed(2)},${result.after.y.toFixed(2)}) moved=${result.moved.toFixed(2)} drift=${drift.toFixed(2)}`
+        : 'no player handle',
+    );
+  }
+
+  for (const [name, route] of Object.entries(physics.routes)) {
+    const gate = `key-walks from spawn to ${name}`;
+    await resetSpawn();
+    const walked = await walkRoute(page, build.id, build, route.waypoints, {
+      finalDist: route.finalDist ?? (build.id === '2d' ? 12 : 1.2),
+    });
+    if (walked.missing) {
+      skip(build.label, gate, 'no debug handle exposed');
+      continue;
+    }
+
+    let at = await readPlayer(page, build.id);
+    let pass = walked.reached;
+    let detail = walked.reached
+      ? `at=(${at?.x?.toFixed(1)},${at?.y?.toFixed(1)}) zone=${at?.zone}`
+      : `stalled at waypoint ${walked.at} (${walked.target ? `${walked.target.x},${walked.target.y}` : '?'}) at=(${at?.x?.toFixed(1)},${at?.y?.toFixed(1)})`;
+
+    if (route.district) {
+      const district = build.districts.find((d) => d.name === route.district);
+      pass = pass && !!district && !!at && at.zone === route.district && atDistrict(build, district, at);
+    } else if (route.target === 'pot') {
+      const world = await readWorld(page, build.id);
+      const near = world.pot && at ? distance(at, world.pot) : Infinity;
+      pass = pass && !!world.pot && near <= route.near;
+      detail += ` potDistance=${Number.isFinite(near) ? near.toFixed(1) : '?'}`;
+    } else if (route.target === 'rival') {
+      // The rival patrols a large loop, so walk toward its live position and re-aim; the
+      // gate proves the patrol area is reachable, not that a moving target stands still.
+      let live = await readWorld(page, build.id);
+      let near = Infinity;
+      for (let attempt = 0; attempt < 4 && live.rival; attempt += 1) {
+        await walkToPoint(page, build.id, live.rival, { timeoutMs: 15000, arriveDist: route.near });
+        at = await readPlayer(page, build.id);
+        live = await readWorld(page, build.id);
+        near = at && live.rival ? distance(at, live.rival) : Infinity;
+        if (near <= route.near) break;
+      }
+      pass = pass && !!live.rival && near <= route.near;
+      detail += ` rivalDistance=${Number.isFinite(near) ? near.toFixed(1) : '?'}`;
+    } else if (route.target === 'stone3') {
+      const jumped = await jumpToward(page, build.id, tileWorld(build, route.jumpTo));
+      let world = await readWorld(page, build.id);
+      if (!world.stone3) {
+        skip(build.label, gate, 'the build exposes no stone 3');
+        continue;
+      }
+      const stone = { x: world.stone3.x, y: world.stone3.y };
+      await walkToPoint(page, build.id, stone, {
+        timeoutMs: 15000,
+        arriveDist: route.near,
+      });
+      world = await pollWorld(page, build.id, (w) => w.stone3?.taken === true, 1500);
+      at = await readPlayer(page, build.id);
+      pass = pass && world.stone3?.taken === true;
+      detail += ` jump=(${jumped.after?.x?.toFixed(1)},${jumped.after?.y?.toFixed(1)}) stone3Taken=${!!world.stone3?.taken}`;
+    }
+
+    check(build.label, gate, pass, detail);
+  }
+
+  check(build.label, 'no console errors in map collision and routes', errors.length === 0, errors.slice(0, 3).join(' | '));
+  await context.close();
+}
+
+/**
+ * Runs the same barrier walk against a source-mutated build. A removed wall must make the
+ * wall gate fail; a sealed tunnel must make the market route fail. These are proofs that
+ * the gates are not vacuous, and they fail the suite if a mutation quietly stops applying.
+ */
+async function runMutantProofs(browser, origin, build) {
+  console.log(`[${tag(build.label)}] — gate mutants`);
+  const physics = PHYSICS[build.id];
+  const wallSpec = physics.collision.wall;
+  const wallMutant = MUTANTS[`${build.id}:wall`];
+  const tunnelMutant = MUTANTS[`${build.id}:tunnel`];
+
+  for (const type of ['wall', 'tunnel']) {
+    const { context, page, errors } = await openContext(browser, { width: 1440, height: 900 });
+    await page.goto(`${origin}/${build.file}?mutant=${type}`, { waitUntil: 'load' });
+    await page.evaluate(() => {
+      localStorage.clear();
+      sessionStorage.clear();
+    });
+    await page.reload({ waitUntil: 'load' });
+    await page.click('#newBtn');
+    await waitFreshRun(page);
+    await setDrawing(page, build.id, false);
+
+    if (type === 'wall') {
+      const result = await holdToward(
+        page,
+        build.id,
+        tileWorld(build, wallSpec.from),
+        tileWorld(build, wallSpec.toward),
+      );
+      const gatePass =
+        !!result.before &&
+        !result.missing &&
+        result.moved >= wallSpec.moved &&
+        wallSpec.pass(result.after ?? result.before, build);
+      const caught =
+        !!result.before &&
+        !result.missing &&
+        result.moved >= wallSpec.moved &&
+        !wallSpec.pass(result.after ?? result.before, build) &&
+        wallSpec.past(result.after, build);
+      check(
+        'mutants',
+        `${build.id} mutant: ${wallMutant.why} makes the wall gate fail`,
+        caught,
+        result.after
+          ? `wall gate passed=${gatePass} moved=${result.moved.toFixed(2)} at=(${result.after.x.toFixed(2)},${result.after.y.toFixed(2)})`
+          : 'no player handle',
+      );
+    } else {
+      const route = physics.routes.market;
+      const walked = await walkRoute(page, build.id, build, route.waypoints, {
+        segmentTimeout: 15000,
+      });
+      const spawn = { x: build.spawn.x, y: build.spawn.y ?? build.spawn.z };
+      const progressed = !!walked.end && distance(walked.end, spawn) > build.grid.cell * 2;
+      const atSealedTunnel = !!walked.end && tunnelMutant.stallZone(walked.end, build);
+      check(
+        'mutants',
+        `${build.id} mutant: ${tunnelMutant.why} makes the market route fail`,
+        !walked.missing && walked.reached === false && progressed && atSealedTunnel,
+        walked.missing
+          ? 'no debug handle'
+          : walked.reached
+            ? 'the route still reached the market'
+            : `stalled at waypoint ${walked.at} at=(${walked.end?.x?.toFixed(1)},${walked.end?.y?.toFixed(1)}) atSeal=${atSealedTunnel}`,
+      );
+    }
+
+    check('mutants', `${build.id} ${type} mutant has no console errors`, errors.length === 0, errors.slice(0, 3).join(' | '));
+    await context.close();
+  }
+}
+
 /* --------------------- external assets and libraries --------------------- */
 
 const INLINE_SCHEME = /^(?:#|data:|blob:|about:|mailto:|tel:|javascript:)/i;
@@ -1779,6 +2337,8 @@ try {
     await runTitleKeyboard(browser, origin, build);
     await runSeenZoneHints(browser, origin, build);
     await runDistrictWalk(browser, origin, build);
+    await runMapPhysics(browser, origin, build);
+    await runMutantProofs(browser, origin, build);
     await runNoExternalRefs(browser, origin, build);
   }
   await runCrossingFixtures(browser, origin);
