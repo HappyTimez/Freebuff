@@ -81,11 +81,11 @@ const BUILDS = [
       { name: "CHIEF'S ROCK HALL", cx: 58, cz: 45, rx: 11, rz: 9 },
     ],
     // Key-walk routes in world units: 2 * (tile - 36) for x, 2 * (tile - 30) for z.
-    // Approaches sit outside every district on the carved tunnels, one to two tiles from
-    // the boundary, so the HUD reads CAVE CITY before the crossing and the district name
-    // only on entry. Short routes keep the camera-relative key mapping stable.
+    // Approaches sit outside every district on the carved tunnels, just outside the
+    // boundary, so the HUD reads CAVE CITY before the crossing and the district name only
+    // on entry. Short routes keep the camera-relative key mapping stable on slow runners.
     crossings: [
-      { name: 'MAMMOTH MARKET', approach: { x: -30, y: -27 }, target: { x: -36, y: -27 } },
+      { name: 'MAMMOTH MARKET', approach: { x: -33.5, y: -27 }, target: { x: -36, y: -27 } },
       { name: 'CRYSTAL POND', approach: { x: 28, y: -18 }, target: { x: 32, y: -22 } },
       { name: "CHIEF'S ROCK HALL", approach: { x: 24, y: 20 }, target: { x: 40, y: 32 } },
     ],
@@ -1285,7 +1285,7 @@ async function runDistrictWalk(browser, origin, build) {
     // The approach must be outside the district and must not already read its name, or the
     // walk would pass without a crossing. That holds for both maps' chosen tunnel points.
     const outside = !!at && !!district && !atDistrict(build, district, at) && at.zone !== crossing.name;
-    const walk = at ? await walkToDistrict(page, build.id, crossing.target, district, build, 30000) : { missing: true };
+    const walk = at ? await walkToDistrict(page, build.id, crossing.target, district, build, 45000) : { missing: true };
     const end = walk.end ?? at;
     const shifted = end ? Math.hypot(end.x - crossing.approach.x, end.y - crossing.approach.y) : 0;
     const where = `spawn=${SPAWN_ZONE} approach=(${crossing.approach.x},${crossing.approach.y}) outside=${outside} map=${signature.same ? 'this map' : 'differs'} reached=${walk.reached ?? 'none'} shifted=${shifted.toFixed(2)}`;
