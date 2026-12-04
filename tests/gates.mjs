@@ -81,11 +81,12 @@ const BUILDS = [
       { name: "CHIEF'S ROCK HALL", cx: 58, cz: 45, rx: 11, rz: 9 },
     ],
     // Key-walk routes in world units: 2 * (tile - 36) for x, 2 * (tile - 30) for z.
-    // Approaches sit outside every district on the carved tunnels, just outside the
-    // boundary, so the HUD reads CAVE CITY before the crossing and the district name only
-    // on entry. Short routes keep the camera-relative key mapping stable on slow runners.
+    // Approaches sit outside the district on the carved tunnels (the market's is 4 world
+    // units out), so the HUD reads CAVE CITY before the crossing and the district name only
+    // on entry. The walk waits on real frames with drawing paused, so a long approach does
+    // not depend on the runner's render speed (see setDrawing and heldFrames).
     crossings: [
-      { name: 'MAMMOTH MARKET', approach: { x: -33.5, y: -27 }, target: { x: -36, y: -27 } },
+      { name: 'MAMMOTH MARKET', approach: { x: -30, y: -27 }, target: { x: -36, y: -27 } },
       { name: 'CRYSTAL POND', approach: { x: 28, y: -18 }, target: { x: 32, y: -22 } },
       { name: "CHIEF'S ROCK HALL", approach: { x: 24, y: 20 }, target: { x: 40, y: 32 } },
     ],
@@ -619,6 +620,47 @@ const settleCamera = (page, id) =>
     : Promise.resolve();
 
 /**
+ * The 3D build repaints a 1440×900 WebGL scene every animation frame. Headless CI's
+ * software renderer can take seconds for one frame, so a wall-clock key hold may sample no
+ * frames at all and a walk that is still moving reads as stuck. Drawing is not what the
+ * crossing gate checks — movement, zone, toast and save logic are unchanged by it — so the
+ * district walk paints nothing. The build's own animation loop still drives every frame;
+ * the harness only removes what made those frames slow.
+ */
+const setDrawing = (page, id, enabled) =>
+  id === '3d'
+    ? page.evaluate((draw) => {
+        const renderer = window.CaveCity?.renderer;
+        if (!renderer) return false;
+        if (draw) {
+          if (!renderer.__gatesRender) return false;
+          renderer.render = renderer.__gatesRender;
+          delete renderer.__gatesRender;
+        } else {
+          if (renderer.__gatesRender) return true; // already paused
+          renderer.__gatesRender = renderer.render;
+          renderer.render = () => {};
+        }
+        return true;
+      }, enabled)
+    : Promise.resolve(false);
+
+/**
+ * Holds the keys for n real animation frames — the build's animation loop must move the
+ * player, not the harness stepping the world. The bound keeps a stalled loop from hanging
+ * the suite; a timed-out hold keeps whatever movement its frames produced, and the walk's
+ * stuck counter decides whether the build failed or the runner is too slow.
+ */
+async function heldFrames(page, n, timeoutMs = 15000) {
+  let timer;
+  const expired = new Promise((done) => {
+    timer = setTimeout(done, timeoutMs);
+  });
+  await Promise.race([nextFrames(page, n).catch(() => {}), expired]);
+  clearTimeout(timer);
+}
+
+/**
  * Reads the 3D build's camera-relative movement basis from the live camera. The build moves
  * along the screen axes derived from the camera-to-player vector, and the camera bearing
  * differs per district, so read it for every hold instead of assuming world axes.
@@ -681,10 +723,14 @@ async function walkToDistrict(page, id, target, district, build, timeoutMs = 450
     if (sidestep && keys.length > 1) keys = [keys[keys.length - 1]]; // slide on one axis
     if (!keys.length) break;
 
-    // Longer holds keep the camera-relative direction stable between corrections.
+    // Longer holds keep the camera-relative direction stable between corrections. The 3D
+    // build waits on real frames, not the clock: CI's software renderer could take longer
+    // than the hold itself for one frame, so a timed hold sampled no frames and read as
+    // stuck. Its animation loop still moves the player on every frame it gets.
     await page.keyboard.down('ShiftLeft'); // sprint
     for (const key of keys) await page.keyboard.down(key);
-    await page.waitForTimeout(600);
+    if (id === '3d') await heldFrames(page, 10);
+    else await page.waitForTimeout(600);
     for (const key of keys) await page.keyboard.up(key);
     await page.keyboard.up('ShiftLeft');
 
@@ -729,9 +775,10 @@ function crossingOutcome({ walk, signature, spawnMatches, shifted, where }) {
 }
 
 /**
- * Movement under this per 600ms hold means a wall, not progress. Headless Chromium advances
- * the 3D build only ~1.3 world units a hold (dt clamp at a low frame rate), so the 2D pixel
- * threshold would read that as stuck and abandon a walk that is still moving.
+ * Movement below this per hold means a wall, not progress. The 2D hold is 600ms of pixels;
+ * the 3D hold is 10 real frames, and its dt clamp means even a very slow runner advances
+ * about a world unit, while a blocked player advances none. The 2D pixel threshold would
+ * read a slow 3D hold as stuck and abandon a walk that is still moving.
  */
 const STUCK_STEP = { '2d': 1.5, '3d': 0.2 };
 
@@ -1221,7 +1268,7 @@ async function runSeenZoneHints(browser, origin, build) {
 /**
  * Walks into every district with real key presses and checks each one's HUD name, toast
  * and recorded seen hint. TORCHLIT PLAZA is where a run spawns, so its crossing is the
- * spawn itself; the other three are walked in from a tunnel just outside their footprint.
+ * spawn itself; the other three are walked in from a tunnel point outside each footprint.
  */
 async function runDistrictWalk(browser, origin, build) {
   console.log(`[${tag(build.label)}] — district crossings and zone hints`);
@@ -1238,6 +1285,7 @@ async function runDistrictWalk(browser, origin, build) {
   await page.waitForSelector('#newBtn');
   await page.click('#newBtn');
   await waitFreshRun(page);
+  const drawingPaused = await setDrawing(page, build.id, false);
 
   // The spawn district is the fourth. Its hint is the first toast a run records, so it is
   // checked from the save rather than from a toast that would already be gone.
@@ -1285,10 +1333,13 @@ async function runDistrictWalk(browser, origin, build) {
     // The approach must be outside the district and must not already read its name, or the
     // walk would pass without a crossing. That holds for both maps' chosen tunnel points.
     const outside = !!at && !!district && !atDistrict(build, district, at) && at.zone !== crossing.name;
-    const walk = at ? await walkToDistrict(page, build.id, crossing.target, district, build, 45000) : { missing: true };
+    // 3D: every hold now waits on real frames, so a slow runner's far market approach needs
+    // more wall-clock headroom than a 2D pixel walk; 2D keeps the shorter budget.
+    const budget = build.id === '3d' ? 90000 : 45000;
+    const walk = at ? await walkToDistrict(page, build.id, crossing.target, district, build, budget) : { missing: true };
     const end = walk.end ?? at;
     const shifted = end ? Math.hypot(end.x - crossing.approach.x, end.y - crossing.approach.y) : 0;
-    const where = `spawn=${SPAWN_ZONE} approach=(${crossing.approach.x},${crossing.approach.y}) outside=${outside} map=${signature.same ? 'this map' : 'differs'} reached=${walk.reached ?? 'none'} shifted=${shifted.toFixed(2)}`;
+    const where = `spawn=${SPAWN_ZONE} approach=(${crossing.approach.x},${crossing.approach.y}) outside=${outside} map=${signature.same ? 'this map' : 'differs'} draw=${drawingPaused ? 'paused' : 'on'} reached=${walk.reached ?? 'none'} shifted=${shifted.toFixed(2)}`;
     const outcome = crossingOutcome({ walk, signature, spawnMatches, shifted, where });
     const passed = outcome.kind === 'pass' && outside;
 
@@ -1317,7 +1368,9 @@ async function runDistrictWalk(browser, origin, build) {
   }
 
   // Every walk above recorded its hint in this run's save. Reload and Continue: with all
-  // four hints seen, not one may toast again.
+  // four hints seen, not one may toast again. The reload is a fresh page, so it draws with
+  // the build's own renderer again.
+  await setDrawing(page, build.id, true);
   await page.reload({ waitUntil: 'load' });
   await page.waitForSelector('#continueBtn');
   await page.evaluate(() => {
