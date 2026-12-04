@@ -85,7 +85,7 @@ const BUILDS = [
     // the boundary, so the HUD reads CAVE CITY before the crossing and the district name
     // only on entry. Short routes keep the camera-relative key mapping stable.
     crossings: [
-      { name: 'MAMMOTH MARKET', approach: { x: -32, y: -24 }, target: { x: -36, y: -28 } },
+      { name: 'MAMMOTH MARKET', approach: { x: -30, y: -27 }, target: { x: -36, y: -27 } },
       { name: 'CRYSTAL POND', approach: { x: 28, y: -18 }, target: { x: 32, y: -22 } },
       { name: "CHIEF'S ROCK HALL", approach: { x: 24, y: 20 }, target: { x: 40, y: 32 } },
     ],
