@@ -603,11 +603,20 @@ function atDistrict(build, district, pos) {
 }
 
 /**
- * Headless Chromium runs the 3D build at a low, clamped frame rate, so the camera needs a
- * moment after a teleport to catch up with the player. Reading its bearing before then
- * steers by the old district's camera and can walk into a wall.
+ * Snaps the 3D camera to its settled position after a teleport. The camera lerps toward
+ * its target with dt, so a wall-clock wait settles differently on every runner; the
+ * build's own step() with a large dt lands it in the same place every time.
  */
-const CAMERA_SETTLE = { '2d': 0, '3d': 900 };
+const settleCamera = (page, id) =>
+  id === '3d'
+    ? page.evaluate(() => {
+        const g = window.CaveCity;
+        if (typeof g?.step === 'function') {
+          g.step(0.5);
+          g.step(0.5);
+        }
+      })
+    : Promise.resolve();
 
 /**
  * Reads the 3D build's camera-relative movement basis from the live camera. The build moves
@@ -637,7 +646,7 @@ const cameraBasis = (page) =>
  * zone (null if it never arrived) plus the position it ended on.
  */
 async function walkToDistrict(page, id, target, district, build, timeoutMs = 45000) {
-  if (CAMERA_SETTLE[id]) await page.waitForTimeout(CAMERA_SETTLE[id]);
+  await settleCamera(page, id);
   let pos = await readPlayer(page, id);
   if (!pos) return { missing: true };
   const deadline = Date.now() + timeoutMs;
