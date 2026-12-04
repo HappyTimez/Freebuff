@@ -1299,6 +1299,33 @@ async function runDistrictWalk(browser, origin, build) {
     );
   }
 
+  // Every walk above recorded its hint in this run's save. Reload and Continue: with all
+  // four hints seen, not one may toast again.
+  await page.reload({ waitUntil: 'load' });
+  await page.waitForSelector('#continueBtn');
+  await page.evaluate(() => {
+    const el = document.getElementById('toast');
+    window.__toastShows = 0;
+    new MutationObserver(() => {
+      if (el.classList.contains('show')) window.__toastShows += 1;
+    }).observe(el, { attributes: true, attributeFilter: ['class'] });
+  });
+  await page.click('#continueBtn');
+  await waitTitleHidden(page);
+  await page.waitForTimeout(2600); // one full toast lifetime (2.1–2.2s) with the observer armed
+  const reloadShows = await page.evaluate(() => window.__toastShows);
+  const reloadSave = await readSave(page, build.key);
+  const reloadHints = Array.isArray(reloadSave?.seenHints) ? reloadSave.seenHints : [];
+  const allSeen = [SPAWN_ZONE, ...build.crossings.map((c) => c.name)].every((name) =>
+    reloadHints.includes(`zone:${name}`),
+  );
+  check(
+    build.label,
+    'the market, pond and hall hints do not re-toast after reload',
+    allSeen && reloadShows === 0,
+    `seenHints=${JSON.stringify(reloadHints)} toast show events=${reloadShows}`,
+  );
+
   check(build.label, 'no console errors in the district walk', errors.length === 0, errors.slice(0, 3).join(' | '));
   await context.close();
 }
